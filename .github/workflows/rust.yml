@@ -1,0 +1,55 @@
+name: rust-core
+
+# Only the portable numeric core. The Android build is untouched by this workflow: an unrelated
+# failure here must not look like a broken APK build, and an APK failure must not look like a
+# broken port.
+on:
+  push:
+    branches: ['**']
+    paths:
+      - 'rust/**'
+      - '.github/workflows/rust.yml'
+  pull_request:
+    paths:
+      - 'rust/**'
+      - '.github/workflows/rust.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: rust-core-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: test / clippy
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: rust
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('rust/**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Test
+        run: cargo test --all --all-targets
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
