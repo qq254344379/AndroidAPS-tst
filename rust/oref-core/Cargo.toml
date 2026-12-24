@@ -1,0 +1,12 @@
+[package]
+name = "oref-core"
+version = "0.1.0"
+description = "Portable, side-effect free re-implementation of the pure numeric helpers used by AAPS openAPS algorithms"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[dev-dependencies]
