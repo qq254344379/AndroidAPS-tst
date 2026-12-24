@@ -159,19 +159,20 @@ class DetermineBasalSMB(
         var suggestedRate = round_basal(rate)
         // Rust SMB core, shadow first: it has to reproduce this clamp exactly. See RustSmbShadow.
         RustSmbShadow.delegate?.let { rust ->
-            val rustRate = rust.clampRate(
-                requestedRate = _rate,
-                maxBasal = profile.max_basal,
-                maxDailyBasal = profile.max_daily_basal,
-                maxDailySafetyMultiplier = profile.max_daily_safety_multiplier,
-                currentBasalSafetyMultiplier = profile.current_basal_safety_multiplier,
-                currentBasal = profile.current_basal
+            suggestedRate = RustSmbShadow.compareDouble(
+                helper = "clampRate",
+                kotlinAnswer = suggestedRate,
+                rustAnswer = rust.clampRate(
+                    requestedRate = _rate,
+                    maxBasal = profile.max_basal,
+                    maxDailyBasal = profile.max_daily_basal,
+                    maxDailySafetyMultiplier = profile.max_daily_safety_multiplier,
+                    currentBasalSafetyMultiplier = profile.current_basal_safety_multiplier,
+                    currentBasal = profile.current_basal
+                ),
+                context = "requested=$_rate"
             )
-            if (rustRate != suggestedRate) {
-                consoleError.add("rust-smb mismatch setTempBasal: kotlin=$suggestedRate rust=$rustRate requested=$_rate")
-            } else if (RustSmbShadow.enforce) {
-                suggestedRate = rustRate
-            }
+            RustSmbShadow.takePendingMessages().forEach { consoleError.add(it) }
         }
         if (currenttemp.duration > (duration - 10) && currenttemp.duration <= 120 && suggestedRate <= currenttemp.rate * 1.2 && suggestedRate >= currenttemp.rate * 0.8 && duration > 0) {
             rT.reason.append(" ${currenttemp.duration}m left and ${currenttemp.rate.withoutZeros()} ~ req ${suggestedRate.withoutZeros()}U/hr: no temp required")
@@ -1295,11 +1296,9 @@ class DetermineBasalSMB(
     private fun zeroTempMinutes(worstCaseInsulinReq: Double, currentBasal: Double, label: String): Int {
         val kotlin = zeroTempMinutesKotlin(worstCaseInsulinReq, currentBasal, label)
         val rust = RustSmbShadow.delegate?.zeroTempMinutes(worstCaseInsulinReq, currentBasal) ?: return kotlin
-        if (rust != kotlin) {
-            consoleError.add("rust-smb mismatch zeroTempMinutes($label): kotlin=$kotlin rust=$rust")
-            return kotlin
-        }
-        return if (RustSmbShadow.enforce) rust else kotlin
+        val effective = RustSmbShadow.compareInt("zeroTempMinutes", kotlin, rust, "label=$label")
+        RustSmbShadow.takePendingMessages().forEach { consoleError.add(it) }
+        return effective
     }
 
     /**
@@ -1320,11 +1319,9 @@ class DetermineBasalSMB(
             carbs = meal_data.carbs,
             enableSmbWithTemptarget = profile.enableSMB_with_temptarget
         ) ?: return kotlin
-        if (rust != kotlin) {
-            consoleError.add("rust-smb mismatch enable_smb: kotlin=$kotlin rust=$rust")
-            return kotlin
-        }
-        return if (RustSmbShadow.enforce) rust else kotlin
+        val effective = RustSmbShadow.compareBoolean("enable_smb", kotlin, rust, "")
+        RustSmbShadow.takePendingMessages().forEach { consoleError.add(it) }
+        return effective
     }
 
 }
