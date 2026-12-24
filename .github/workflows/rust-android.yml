@@ -26,11 +26,9 @@ concurrency:
 
 jobs:
   build-so:
-    name: cargo ndk (arm64, armv7, x86_64)
+    name: cargo ndk arm64-v8a armv7 x86_64
     runs-on: ubuntu-latest
-    timeout-minutes: 20
-    env:
-      ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_LATEST_HOME }}
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
 
@@ -57,10 +55,13 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-ndk-cargo-
 
-      - name: Show NDK
+      - name: Locate the NDK
         run: |
-          echo "ANDROID_NDK_HOME=$ANDROID_NDK_HOME"
-          ls "$ANDROID_NDK_HOME" | head -5
+          NDK="${ANDROID_NDK_HOME:-$ANDROID_NDK_LATEST_HOME}"
+          if [ -z "$NDK" ]; then NDK=$(ls -d "$ANDROID_SDK_ROOT"/ndk/* 2>/dev/null | tail -1); fi
+          echo "using NDK: $NDK"
+          test -d "$NDK"
+          echo "ANDROID_NDK_HOME=$NDK" >> "$GITHUB_ENV"
 
       - name: Build .so for all shipped ABIs
         working-directory: rust
@@ -72,8 +73,7 @@ jobs:
         run: |
           set -e
           for abi in arm64-v8a armeabi-v7a x86_64; do
-            f="app/src/main/jniLibs/$abi/libaaps_smb_core.so"
-            ls -l "$f"
+            ls -l "app/src/main/jniLibs/$abi/libaaps_smb_core.so"
           done
 
       - name: Upload jniLibs
