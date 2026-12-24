@@ -1,15 +1,15 @@
-//! The `no_mangle` attribute is the one piece of `unsafe` this crate needs: it is what makes the
-//! exported symbols keep their JNI names. No `unsafe` block, no raw pointer dereference, no FFI call
-//! happens anywhere below.
-#![allow(unsafe_code)]
-
 //! JNI entry points.
 //!
-//! Every function takes and returns scalars, so nothing here touches JNIEnv. That is why the crate
-//! needs no `jni` dependency and can stay `#![forbid(unsafe_code)]`.
+//! Every function takes and returns scalars, so nothing here ever touches JNIEnv. That is why the
+//! crate needs no `jni` dependency.
 //!
 //! Names must match `app/src/main/kotlin/app/aaps/rust/RustSmbBridge.kt`: Kotlin mangles
 //! `object RustSmbBridge` methods to `Java_app_aaps_rust_RustSmbBridge_<method>`.
+
+// The `no_mangle` attribute is the one piece of `unsafe` in the crate: it is what keeps the exported
+// symbols named the way Kotlin expects. No `unsafe` block, no pointer dereference, no FFI call
+// happens below, which is why the crate keeps `deny(unsafe_code)` and allows it only here.
+#![allow(unsafe_code)]
 
 use std::os::raw::c_void;
 
