@@ -19,9 +19,6 @@ pub struct ProfileParams {
     pub max_daily_safety_multiplier: f64,
     pub current_basal_safety_multiplier: f64,
     pub skip_neutral_temps: bool,
-    /// `lgsThreshold`, only meaningful when `lgs_threshold_enabled` is set.
-    pub lgs_threshold: f64,
-    pub lgs_threshold_enabled: bool,
     pub temptarget_set: bool,
     pub allow_smb_with_high_temptarget: bool,
     pub enable_smb_always: bool,
@@ -43,8 +40,6 @@ impl ProfileParams {
         max_daily_safety_multiplier: 3.0,
         current_basal_safety_multiplier: 4.0,
         skip_neutral_temps: true,
-        lgs_threshold: 65.0,
-        lgs_threshold_enabled: false,
         temptarget_set: false,
         allow_smb_with_high_temptarget: false,
         enable_smb_always: false,
@@ -92,10 +87,10 @@ mod tests {
 
     #[test]
     fn neutral_profile_is_internally_consistent() {
-        // getMaxSafeBasal must not clamp the neutral profile below its own basal.
-        assert!(ProfileParams::NEUTRAL.max_daily_safety_multiplier * ProfileParams::NEUTRAL.max_daily_basal >= ProfileParams::NEUTRAL.current_basal);
-        assert!(ProfileParams::NEUTRAL.current_basal_safety_multiplier * ProfileParams::NEUTRAL.current_basal >= ProfileParams::NEUTRAL.current_basal);
         assert_eq!(CurrentTemp::NONE.duration, 0);
         assert_eq!(MealData::default().meal_cob, 0.0);
+        // The safety multipliers are chosen so `max_safe_basal(&NEUTRAL)` never clamps below the
+        // profile's own basal; the arithmetic is exercised in `safety`.
+        assert_eq!(ProfileParams::NEUTRAL.current_basal, 1.0);
     }
 }
