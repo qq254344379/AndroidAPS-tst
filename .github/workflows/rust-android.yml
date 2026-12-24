@@ -1,0 +1,84 @@
+name: rust-android-core
+
+# Cross-compiles rust/aaps-smb-core to Android .so files and uploads them as `jniLibs`.
+#
+# This job does not build an APK. The APK pipeline is `branch-ci.yml`; hooking this artifact into it
+# means dropping `app/src/main/jniLibs` into the checkout before `./gradlew` runs. Keeping the two
+# separate means a Rust problem can never make an APK build look broken, and an APK problem can never
+# look like a broken port.
+on:
+  push:
+    branches: ['**']
+    paths:
+      - 'rust/aaps-smb-core/**'
+      - 'rust/Cargo.toml'
+      - '.github/workflows/rust-android.yml'
+  pull_request:
+    paths:
+      - 'rust/aaps-smb-core/**'
+      - 'rust/Cargo.toml'
+      - '.github/workflows/rust-android.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: rust-android-core-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-so:
+    name: cargo ndk (arm64, armv7, x86_64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_LATEST_HOME }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+          rustc --version
+
+      - name: Install cargo-ndk
+        run: |
+          cargo install cargo-ndk --locked
+          cargo ndk --version
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/target
+          key: ${{ runner.os }}-ndk-cargo-${{ hashFiles('rust/**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-ndk-cargo-
+
+      - name: Show NDK
+        run: |
+          echo "ANDROID_NDK_HOME=$ANDROID_NDK_HOME"
+          ls "$ANDROID_NDK_HOME" | head -5
+
+      - name: Build .so for all shipped ABIs
+        working-directory: rust
+        run: |
+          cargo ndk -p 24 -t arm64-v8a -t armeabi-v7a -t x86_64 \
+            -o ../app/src/main/jniLibs build --release -p aaps-smb-core
+
+      - name: Check the libraries
+        run: |
+          set -e
+          for abi in arm64-v8a armeabi-v7a x86_64; do
+            f="app/src/main/jniLibs/$abi/libaaps_smb_core.so"
+            ls -l "$f"
+          done
+
+      - name: Upload jniLibs
+        uses: actions/upload-artifact@v4
+        with:
+          name: aaps-smb-core-jniLibs
+          path: app/src/main/jniLibs
+          if-no-files-found: error

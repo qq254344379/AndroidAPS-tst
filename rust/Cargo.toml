@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["oref-core"]
+members = ["oref-core", "aaps-smb-core"]
 
 [workspace.package]
 edition = "2021"
@@ -10,3 +10,7 @@ publish = false
 
 [profile.release]
 lto = "thin"
+# Smaller shipped .so: one codegen unit, symbols stripped by cargo-ndk.
+codegen-units = 1
+opt-level = "s"
+panic = "abort"

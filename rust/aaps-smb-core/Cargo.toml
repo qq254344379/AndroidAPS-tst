@@ -1,0 +1,16 @@
+[package]
+name = "aaps-smb-core"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "aaps_smb_core"
+# cdylib: what ships inside the APK as libaaps_smb_core.so
+# rlib:   what the host tests and clippy build against
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+oref-core = { path = "../oref-core" }

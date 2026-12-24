@@ -1,5 +1,6 @@
 package app.aaps
 
+import app.aaps.rust.RustSmbBridge
 import android.app.Application
 import android.app.LocaleManager
 import android.bluetooth.BluetoothDevice
@@ -211,6 +212,10 @@ class MainApp : Application(), MetroMemberInjector, MetroViewModelFactoryOwner, 
 
     override fun onCreate() {
         super.onCreate()
+
+        // Optional: attach the Rust SMB core when this build actually shipped the .so. Any failure
+        // (wrong ABI, missing library, disabled preference) leaves the Kotlin loop untouched.
+        RustSmbBridge.install(this)
 
         // The settings first: everything below reads them. Opened here on purpose, not on first use, so a
         // store that cannot be read is found at once and handled in one place.

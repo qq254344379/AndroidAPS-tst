@@ -65,7 +65,7 @@ class DetermineBasalSMB(
 
     // A profile can have a basal of 0 for some hours. There is then no basal to make up for with a zero temp:
     // dividing by 0 here gave Infinity and a false non-finite report. The result was 0 before too.
-    private fun zeroTempMinutes(worstCaseInsulinReq: Double, currentBasal: Double, label: String): Int =
+    private fun zeroTempMinutesKotlin(worstCaseInsulinReq: Double, currentBasal: Double, label: String): Int =
         if (currentBasal <= 0.0) 0 else round(60 * worstCaseInsulinReq / currentBasal, label)
 
     // kotlin.math.max and Double.coerceAtLeast both propagate NaN. This variant pins
@@ -89,7 +89,7 @@ class DetermineBasalSMB(
     //if (profile.out_units === "mmol/L") round(value / 18, 1).toFixed(1);
     //else Math.round(value);
 
-    fun enable_smb(profile: OapsProfile, microBolusAllowed: Boolean, meal_data: MealData, target_bg: Double): Boolean {
+    private fun enableSmbKotlin(profile: OapsProfile, microBolusAllowed: Boolean, meal_data: MealData, target_bg: Double): Boolean {
         // disable SMB when a high temptarget is set
         if (!microBolusAllowed) {
             consoleError.add("SMB disabled (!microBolusAllowed)")
@@ -156,7 +156,23 @@ class DetermineBasalSMB(
         if (rate < 0) rate = 0.0
         else if (rate > maxSafeBasal) rate = maxSafeBasal
 
-        val suggestedRate = round_basal(rate)
+        var suggestedRate = round_basal(rate)
+        // Rust SMB core, shadow first: it has to reproduce this clamp exactly. See RustSmbShadow.
+        RustSmbShadow.delegate?.let { rust ->
+            val rustRate = rust.clampRate(
+                requestedRate = _rate,
+                maxBasal = profile.max_basal,
+                maxDailyBasal = profile.max_daily_basal,
+                maxDailySafetyMultiplier = profile.max_daily_safety_multiplier,
+                currentBasalSafetyMultiplier = profile.current_basal_safety_multiplier,
+                currentBasal = profile.current_basal
+            )
+            if (rustRate != suggestedRate) {
+                consoleError.add("rust-smb mismatch setTempBasal: kotlin=$suggestedRate rust=$rustRate requested=$_rate")
+            } else if (RustSmbShadow.enforce) {
+                suggestedRate = rustRate
+            }
+        }
         if (currenttemp.duration > (duration - 10) && currenttemp.duration <= 120 && suggestedRate <= currenttemp.rate * 1.2 && suggestedRate >= currenttemp.rate * 0.8 && duration > 0) {
             rT.reason.append(" ${currenttemp.duration}m left and ${currenttemp.rate.withoutZeros()} ~ req ${suggestedRate.withoutZeros()}U/hr: no temp required")
             return rT
@@ -1272,4 +1288,43 @@ class DetermineBasalSMB(
             return setTempBasal(rate, 30, profile, rT, currenttemp)
         }
     }
+    /**
+     * `zeroTempMinutes()` with the Rust core in the loop. Rust runs in shadow mode until
+     * [RustSmbShadow.enforce] is switched on; a disagreement is logged, never silently applied.
+     */
+    private fun zeroTempMinutes(worstCaseInsulinReq: Double, currentBasal: Double, label: String): Int {
+        val kotlin = zeroTempMinutesKotlin(worstCaseInsulinReq, currentBasal, label)
+        val rust = RustSmbShadow.delegate?.zeroTempMinutes(worstCaseInsulinReq, currentBasal) ?: return kotlin
+        if (rust != kotlin) {
+            consoleError.add("rust-smb mismatch zeroTempMinutes($label): kotlin=$kotlin rust=$rust")
+            return kotlin
+        }
+        return if (RustSmbShadow.enforce) rust else kotlin
+    }
+
+    /**
+     * `enable_smb()` with the Rust core in the loop. The profile switches deciding this are plain
+     * booleans, which is exactly the kind of logic worth having one reviewed implementation of.
+     */
+    fun enable_smb(profile: OapsProfile, microBolusAllowed: Boolean, meal_data: MealData, target_bg: Double): Boolean {
+        val kotlin = enableSmbKotlin(profile, microBolusAllowed, meal_data, target_bg)
+        val rust = RustSmbShadow.delegate?.enableSmb(
+            microBolusAllowed = microBolusAllowed,
+            allowSmbWithHighTemptarget = profile.allowSMB_with_high_temptarget,
+            temptargetSet = profile.temptargetSet,
+            targetBg = target_bg,
+            enableSmbAlways = profile.enableSMB_always,
+            enableSmbWithCob = profile.enableSMB_with_COB,
+            mealCob = meal_data.mealCOB,
+            enableSmbAfterCarbs = profile.enableSMB_after_carbs,
+            carbs = meal_data.carbs,
+            enableSmbWithTemptarget = profile.enableSMB_with_temptarget
+        ) ?: return kotlin
+        if (rust != kotlin) {
+            consoleError.add("rust-smb mismatch enable_smb: kotlin=$kotlin rust=$rust")
+            return kotlin
+        }
+        return if (RustSmbShadow.enforce) rust else kotlin
+    }
+
 }
