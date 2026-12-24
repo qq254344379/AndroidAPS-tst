@@ -1,3 +1,8 @@
+//! The `no_mangle` attribute is the one piece of `unsafe` this crate needs: it is what makes the
+//! exported symbols keep their JNI names. No `unsafe` block, no raw pointer dereference, no FFI call
+//! happens anywhere below.
+#![allow(unsafe_code)]
+
 //! JNI entry points.
 //!
 //! Every function takes and returns scalars, so nothing here touches JNIEnv. That is why the crate
@@ -16,7 +21,7 @@ type JDouble = f64;
 type JInt = i32;
 type JBoolean = u8;
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_app_aaps_rust_RustSmbBridge_nativeAbiVersion(
     _env: *mut c_void,
     _this: *mut c_void,
@@ -24,7 +29,7 @@ pub extern "system" fn Java_app_aaps_rust_RustSmbBridge_nativeAbiVersion(
     ABI_VERSION
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_app_aaps_rust_RustSmbBridge_nativeClampRate(
     _env: *mut c_void,
     _this: *mut c_void,
@@ -45,7 +50,7 @@ pub extern "system" fn Java_app_aaps_rust_RustSmbBridge_nativeClampRate(
     )
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_app_aaps_rust_RustSmbBridge_nativeTempCode(
     _env: *mut c_void,
     _this: *mut c_void,
@@ -74,7 +79,7 @@ pub extern "system" fn Java_app_aaps_rust_RustSmbBridge_nativeTempCode(
     )
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_app_aaps_rust_RustSmbBridge_nativeEnableSmb(
     _env: *mut c_void,
     _this: *mut c_void,
@@ -103,7 +108,7 @@ pub extern "system" fn Java_app_aaps_rust_RustSmbBridge_nativeEnableSmb(
     ))
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_app_aaps_rust_RustSmbBridge_nativeZeroTempMinutes(
     _env: *mut c_void,
     _this: *mut c_void,
@@ -113,7 +118,7 @@ pub extern "system" fn Java_app_aaps_rust_RustSmbBridge_nativeZeroTempMinutes(
     zero_temp_minutes(worst_case_insulin_req, current_basal)
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_app_aaps_rust_RustSmbBridge_nativeExpectedDelta(
     _env: *mut c_void,
     _this: *mut c_void,

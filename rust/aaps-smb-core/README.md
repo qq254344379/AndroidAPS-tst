@@ -3,8 +3,9 @@
 The Rust part of the SMB loop, and only the part that earns its place.
 
 `oref-core` next door is the portable pure-function core. This crate is the thin Android adapter on
-top of it: plain JNI entry points, scalars only, no `jni` crate, no `unsafe`, no allocation in the
-hot path.
+top of it: plain JNI entry points, scalars only, no `jni` crate, no `unsafe` block, no allocation in the hot
+path. The only `unsafe` anywhere is the `#[unsafe(no_mangle)]` attribute that keeps the exported
+symbols named the way Kotlin's `external fun` expects.
 
 ## What is in here
 

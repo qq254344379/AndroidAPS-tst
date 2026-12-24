@@ -16,7 +16,7 @@
 //! The exported entry points take and return scalars only. That keeps the JNI edge free of object
 //! marshalling, free of the `jni` crate, and free of `unsafe` code.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 #![allow(non_snake_case)]
 #![allow(clippy::too_many_arguments)]
 
