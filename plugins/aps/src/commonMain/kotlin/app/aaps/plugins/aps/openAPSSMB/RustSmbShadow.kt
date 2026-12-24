@@ -9,8 +9,9 @@ package app.aaps.plugins.aps.openAPSSMB
  * Kotlin code below runs exactly as before.
  *
  * Default mode is shadow: the Kotlin answer is always the one used, the Rust answer is only compared
- * against it and a difference is written to the APS console log. [enforce] is the switch that lets
- * Rust replace the Kotlin answer; it stays off until the shadow log is clean on real data.
+ * against it and a difference is written to the APS console log. Takeover is per helper, see
+ * [enforceEnableSmb], [enforceZeroTempMinutes] and [enforceClampRate]; each stays off until the shadow
+ * log for that helper is clean on real data.
  */
 object RustSmbShadow {
 
@@ -69,9 +70,31 @@ object RustSmbShadow {
     @Volatile
     var delegate: Delegate? = null
 
-    /** `false` (default) = observe only. `true` = the Rust answer wins. */
+    /**
+     * Per helper takeover switches, all `false` (shadow) by default. A helper whose switch is on lets the
+     * Rust answer replace the Kotlin one — but only while the two agree, so a disagreement can never change
+     * the outcome. `OpenAPSSMBPlugin` refreshes all three from preferences once per loop, so flipping a
+     * switch in the settings screen applies on the next APS run without a restart.
+     */
     @Volatile
-    var enforce: Boolean = false
+    var enforceEnableSmb: Boolean = false
+
+    @Volatile
+    var enforceZeroTempMinutes: Boolean = false
+
+    @Volatile
+    var enforceClampRate: Boolean = false
+
+    /** `true` when every wired helper is answered by Rust. */
+    val enforceAll: Boolean get() = enforceEnableSmb && enforceZeroTempMinutes && enforceClampRate
+
+    /** Switch state of one helper. A name that is not wired is never enforced. */
+    fun enforced(helper: String): Boolean = when (helper) {
+        "enable_smb"      -> enforceEnableSmb
+        "zeroTempMinutes" -> enforceZeroTempMinutes
+        "clampRate"       -> enforceClampRate
+        else              -> false
+    }
 
     val active: Boolean get() = delegate != null
 
@@ -90,26 +113,27 @@ object RustSmbShadow {
     private val pending = ArrayList<String>()
 
     /**
-     * Compares one answer. The Kotlin answer is returned whenever the two disagree, and also while
-     * [enforce] is off; the Rust answer is only returned when it agrees and [enforce] is on.
+     * Compares one answer. The Kotlin answer is returned whenever the two disagree, and also while that
+     * helper's switch is off; the Rust answer is only returned when it agrees and the switch is on.
      *
      * Called from the APS worker thread only, so the counters are plain fields.
      */
     fun compareDouble(helper: String, kotlinAnswer: Double, rustAnswer: Double, context: String): Double =
-        if (record(helper, kotlinAnswer == rustAnswer, "kotlin=$kotlinAnswer rust=$rustAnswer" + suffix(context)) && enforce) rustAnswer
+        if (record(helper, kotlinAnswer == rustAnswer, "kotlin=$kotlinAnswer rust=$rustAnswer" + suffix(context)) && enforced(helper)) rustAnswer
         else kotlinAnswer
 
     fun compareInt(helper: String, kotlinAnswer: Int, rustAnswer: Int, context: String): Int =
-        if (record(helper, kotlinAnswer == rustAnswer, "kotlin=$kotlinAnswer rust=$rustAnswer" + suffix(context)) && enforce) rustAnswer
+        if (record(helper, kotlinAnswer == rustAnswer, "kotlin=$kotlinAnswer rust=$rustAnswer" + suffix(context)) && enforced(helper)) rustAnswer
         else kotlinAnswer
 
     fun compareBoolean(helper: String, kotlinAnswer: Boolean, rustAnswer: Boolean, context: String): Boolean =
-        if (record(helper, kotlinAnswer == rustAnswer, "kotlin=$kotlinAnswer rust=$rustAnswer" + suffix(context)) && enforce) rustAnswer
+        if (record(helper, kotlinAnswer == rustAnswer, "kotlin=$kotlinAnswer rust=$rustAnswer" + suffix(context)) && enforced(helper)) rustAnswer
         else kotlinAnswer
 
     /** Current `calls/mismatches` per helper, for the periodic log line and for diagnostics. */
     fun snapshot(): String =
-        "rust-smb shadow: " + helpers.indices.joinToString(", ") { "${helpers[it]} ${calls[it]}/${mismatches[it]}" } + " enforce=$enforce"
+        "rust-smb shadow: " + helpers.indices.joinToString(", ") { "${helpers[it]} ${calls[it]}/${mismatches[it]}" } +
+            " enforce=" + helpers.joinToString(",", "[", "]") { "$it=${enforced(it)}" }
 
     /** Takes whatever has to be written to the APS console since the last call. */
     fun takePendingMessages(): List<String> {

@@ -13,8 +13,8 @@ import app.aaps.plugins.aps.openAPSSMB.RustSmbShadow
  *   JVM desktop build, iOS, unit tests) simply logs one line and leaves the loop byte-for-byte as
  *   it was. [System.loadLibrary] failing is a normal outcome here, not an error path.
  * * **Shadow by default.** Attaching does not change any decision. Rust answers are compared with
- *   the Kotlin ones and differences go to the APS console log; [RustSmbShadow.enforce] is what
- *   makes Rust authoritative, and it stays off until that log is clean on real data.
+ *   the Kotlin ones and differences go to the APS console log; the per helper switches in
+ *   [RustSmbShadow] make Rust authoritative, and they stay off until that log is clean on real data.
  * * **Nothing here is a safety layer of its own.** The Kotlin code keeps doing the actual work, so a
  *   panic, an ABI skew or a missing `.so` cannot leave the loop without an answer.
  */
@@ -50,11 +50,14 @@ object RustSmbBridge : RustSmbShadow.Delegate {
             status = "abi mismatch ($abi)"
             return
         }
-        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        RustSmbShadow.enforce = prefs.getBoolean(KEY_ENFORCE, false)
+        // The old single `enforce` flag is deliberately not read any more: takeover is per helper now and
+        // lives in AAPS preferences, refreshed by OpenAPSSMBPlugin on every loop. Reading it here would
+        // silently override those switches on startup.
+        val legacy = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_ENFORCE, false)
+        if (legacy) Log.i(TAG, "legacy rust_smb/$KEY_ENFORCE=true ignored, per helper switches are authoritative")
         RustSmbShadow.delegate = this
         attached = true
-        status = "attached abi=$abi enforce=${RustSmbShadow.enforce}"
+        status = "attached abi=$abi (takeover per helper, see Rust SMB core settings)"
         Log.i(TAG, status)
     }
 

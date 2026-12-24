@@ -128,6 +128,31 @@ enum class BooleanKey(
         sync = SyncSpec(SyncChannel.Cold, SyncDirection.Bidirectional)
     ),
     ApsUseUam("use_uam", true, KeysStrings.pref_title_aps_use_uam, KeysStrings.pref_summary_aps_use_uam, defaultedBySM = true, sync = SyncSpec(SyncChannel.Cold, SyncDirection.Bidirectional)),
+
+    // Rust SMB core (`libaaps_smb_core.so`), one switch per helper. Off = shadow only: the Rust answer is
+    // compared and logged, Kotlin decides. On = the Rust answer is used for that helper, and only while the
+    // two agree, so a disagreement always falls back to Kotlin. Android only: no other platform ships the .so.
+    ApsRustSmbEnforceEnableSmb(
+        "rust_smb_enforce_enable_smb",
+        false,
+        TextRef.Literal("Rust: let enable_smb decide"),
+        TextRef.Literal("Take the Rust answer for enable_smb when it matches Kotlin. Off = log only."),
+        platforms = setOf(AppPlatform.Android)
+    ),
+    ApsRustSmbEnforceZeroTempMinutes(
+        "rust_smb_enforce_zero_temp_minutes",
+        false,
+        TextRef.Literal("Rust: let zeroTempMinutes decide"),
+        TextRef.Literal("Take the Rust answer for zeroTempMinutes when it matches Kotlin. Off = log only."),
+        platforms = setOf(AppPlatform.Android)
+    ),
+    ApsRustSmbEnforceClampRate(
+        "rust_smb_enforce_clamp_rate",
+        false,
+        TextRef.Literal("Rust: let clampRate decide"),
+        TextRef.Literal("Take the Rust answer for clampRate when it matches Kotlin. Caps the TBR, highest impact."),
+        platforms = setOf(AppPlatform.Android)
+    ),
     ApsSensitivityRaisesTarget(
         "sensitivity_raises_target", true, KeysStrings.pref_title_aps_sensitivity_raises_target, KeysStrings.pref_summary_aps_sensitivity_raises_target, defaultedBySM = true,
         visibility = ElementVisibility {

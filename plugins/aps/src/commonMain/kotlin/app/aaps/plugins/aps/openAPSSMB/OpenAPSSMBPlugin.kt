@@ -53,6 +53,7 @@ import app.aaps.core.keys.DoubleKey
 import app.aaps.core.keys.IntKey
 import app.aaps.core.keys.UnitDoubleKey
 import app.aaps.core.keys.interfaces.Preferences
+import app.aaps.core.keys.interfaces.TextRef
 import app.aaps.core.keys.interfaces.TextRef.Companion.withArgs
 import app.aaps.core.objects.constraints.ConstraintObject
 import app.aaps.core.objects.extensions.convertedToAbsolute
@@ -281,6 +282,7 @@ open class OpenAPSSMBPlugin(
 
     override suspend fun invoke(initiator: String, tempBasalFallback: Boolean) = withContext(Dispatchers.Default) {
         aapsLogger.debug(LTag.APS, "invoke from $initiator tempBasalFallback: $tempBasalFallback")
+        refreshRustSmbTakeover()
         lastAPSResult = null
         val glucoseStatus = glucoseStatusProvider.glucoseStatusData
         val profile = profileFunction.getProfile()
@@ -564,6 +566,16 @@ open class OpenAPSSMBPlugin(
         return value
     }
 
+    /**
+     * The Rust takeover switches are read once per loop rather than cached at startup, so flipping one in
+     * the settings screen applies on the next APS run: no restart, no preference listener to leak.
+     */
+    private fun refreshRustSmbTakeover() {
+        RustSmbShadow.enforceEnableSmb = preferences.get(BooleanKey.ApsRustSmbEnforceEnableSmb)
+        RustSmbShadow.enforceZeroTempMinutes = preferences.get(BooleanKey.ApsRustSmbEnforceZeroTempMinutes)
+        RustSmbShadow.enforceClampRate = preferences.get(BooleanKey.ApsRustSmbEnforceClampRate)
+    }
+
     override fun getPreferenceScreenContent() = PreferenceSubScreenDef(
         key = "openapssmb_settings",
         title = ApsStrings.openapssmb,
@@ -588,6 +600,15 @@ open class OpenAPSSMBPlugin(
             IntKey.ApsUamMaxMinutesOfBasalToLimitSmb,
             BooleanKey.ApsUseUam,
             IntKey.ApsCarbsRequestThreshold,
+            PreferenceSubScreenDef(
+                key = "rust_smb_core",
+                title = TextRef.Literal("Rust SMB core"),
+                items = listOf(
+                    BooleanKey.ApsRustSmbEnforceEnableSmb,
+                    BooleanKey.ApsRustSmbEnforceZeroTempMinutes,
+                    BooleanKey.ApsRustSmbEnforceClampRate
+                )
+            ),
             PreferenceSubScreenDef(
                 key = "absorption_smb_advanced",
                 title = CoreUiStrings.advanced_settings_title,

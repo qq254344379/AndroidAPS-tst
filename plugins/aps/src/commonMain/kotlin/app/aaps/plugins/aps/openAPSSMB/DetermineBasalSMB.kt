@@ -1291,7 +1291,7 @@ class DetermineBasalSMB(
     }
     /**
      * `zeroTempMinutes()` with the Rust core in the loop. Rust runs in shadow mode until
-     * [RustSmbShadow.enforce] is switched on; a disagreement is logged, never silently applied.
+     * [RustSmbShadow.enforceZeroTempMinutes] is switched on; a disagreement is logged, never silently applied.
      */
     private fun zeroTempMinutes(worstCaseInsulinReq: Double, currentBasal: Double, label: String): Int {
         val kotlin = zeroTempMinutesKotlin(worstCaseInsulinReq, currentBasal, label)
