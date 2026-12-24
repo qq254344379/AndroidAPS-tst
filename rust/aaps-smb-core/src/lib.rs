@@ -220,7 +220,9 @@ mod tests {
 
     #[test]
     fn expected_delta_matches_the_kotlin_helper() {
-        // bgi 0, target 100, eventual 160 -> 60 / 24 = 2.5
-        assert_eq!(expected_delta(100.0, 160.0, 0.0), 2.5);
+        // target 100, eventual 160, bgi 0: (target - eventual) / 24 = -60 / 24 = -2.5
+        assert_eq!(expected_delta(100.0, 160.0, 0.0), -2.5);
+        // a flat curve returns exactly bgi, same as the Kotlin helper
+        assert_eq!(expected_delta(100.0, 100.0, 1.25), 1.25);
     }
 }
