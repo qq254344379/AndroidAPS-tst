@@ -104,7 +104,7 @@ internal const val PENDING_BOLUS_MATCH_WINDOW_IN_MS = 60L * 60L * 1000L
  * @property bolusType Which kind of bolus was requested.
  */
 @OptIn(ExperimentalTime::class)
-internal data class PendingBolusCredential(
+data class PendingBolusCredential(
     val totalAmount: Int,
     val requestedAt: Instant,
     val bolusType: CMDDeliverBolusType
