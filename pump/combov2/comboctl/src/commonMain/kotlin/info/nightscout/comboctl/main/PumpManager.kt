@@ -60,7 +60,7 @@ class PumpManager(
     // Pump.pendingBolusCredential of the last released Pump instance of each pump. A bolus whose
     // outcome stayed unknown has to be recognized by the connection that requests the next bolus,
     // and that is a new Pump instance (#5359, #5377).
-    private val pendingBolusCredential = mutableMapOf<BluetoothAddress, PendingBolusCredential>()
+    private val pendingBolusCredentials = mutableMapOf<BluetoothAddress, PendingBolusCredential>()
 
     /**
      * Stage for when discovery is aborted due to an error.
@@ -431,7 +431,7 @@ class PumpManager(
                 pumpStateStore,
                 initialBasalProfile,
                 newBolusSeen[pumpAddress] ?: false,
-                pendingBolusCredential[pumpAddress],
+                pendingBolusCredentials[pumpAddress],
                 onEvent
             )
 
@@ -456,11 +456,13 @@ class PumpManager(
             }
 
             // An unpaired pump starts again with nothing seen.
-            if (pumpStateStore.hasPumpState(acquiredPumpAddress))
+            if (pumpStateStore.hasPumpState(acquiredPumpAddress)) {
                 newBolusSeen[acquiredPumpAddress] = pump.newBolusSeen
-                pump.pendingBolusCredential?.let { pendingBolusCredential[acquiredPumpAddress] = it }
-            else
+                pump.pendingBolusCredential?.let { pendingBolusCredentials[acquiredPumpAddress] = it }
+            } else {
                 newBolusSeen.remove(acquiredPumpAddress)
+                pendingBolusCredentials.remove(acquiredPumpAddress)
+            }
         }
     }
 
