@@ -1,6 +1,8 @@
 package app.aaps.core.data.model
 
-fun SourceSensor.advancedFilteringSupported(): Boolean = this in ADVANCED_FILTERING_SENSORS
+// -SMB build: every BG source supports advanced filtering, so SMB and dynamic
+// sensitivity are never gated by the sensor model (any CGM, follower or manual BG).
+fun SourceSensor.advancedFilteringSupported(): Boolean = true
 
 /**
  * True when a long flat line from this source can mean a stuck sensor and not a steady glucose, so
