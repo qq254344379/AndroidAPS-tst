@@ -361,7 +361,10 @@ class ComboV2Plugin(
                         notificationManager.dismiss(NotificationId.BLUETOOTH_NOT_ENABLED)
 
                         aapsLogger.debug(LTag.PUMP, "Setting up pump manager")
-                        val newPumpManager = ComboCtlPumpManager(newBluetoothInterface, pumpStateStore)
+                        val newPumpManager = ComboCtlPumpManager(
+                            newBluetoothInterface,
+                            pumpStateStore
+                        ) { preferences.get(ComboBooleanKey.RecognizeUnknownBolus) }
                         newPumpManager.setup {
                             _pairedStateUIFlow.value = false
                             unpairing = false
@@ -2466,6 +2469,7 @@ class ComboV2Plugin(
             ComboIntKey.DiscoveryDuration,
             ComboBooleanKey.AutomaticReservoirEntry,
             ComboBooleanKey.AutomaticBatteryEntry,
+            ComboBooleanKey.RecognizeUnknownBolus,
             ComboBooleanKey.VerboseLogging
         ),
         icon = pluginDescription.icon

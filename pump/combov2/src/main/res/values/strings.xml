@@ -72,6 +72,7 @@ If no connection is established after more than ~5 minutes:\n\n
     <string name="combov2_pairing_pin_failure">PIN did not work. Check if there was a typo. If this keeps happening, cancel and retry pairing.</string>
     <string name="combov2_discovery_duration">Discovery duration (in seconds)</string>
     <string name="combov2_verbose_logging">Enable verbose Combo logging</string>
+    <string name="combov2_recognize_unknown_bolus">Recognize own bolus with unknown outcome</string>
     <string name="combov2_getting_basal_profile">Getting basal profile; %1$d factor(s) read</string>
     <string name="combov2_setting_basal_profile">Setting basal profile; %1$d factor(s) written</string>
     <string name="combov2_delivering_bolus">Delivering bolus (%1$.1f of %2$.1f U delivered)</string>

@@ -36,7 +36,12 @@ private val logger = Logger.get("PumpManager")
  */
 class PumpManager(
     private val bluetoothInterface: BluetoothInterface,
-    private val pumpStateStore: PumpStateStore
+    private val pumpStateStore: PumpStateStore,
+    /**
+     * Read on every connection, so that switching it in the settings takes effect with the
+     * next connection without re-creating the manager. Off means upstream master behaviour.
+     */
+    private val isPendingBolusCredentialEnabled: () -> Boolean = { true }
 ) {
     // Coroutine mutex. This is used to prevent race conditions while
     // accessing acquiredPumps and the pumpStateStore. The mutex is needed
@@ -56,6 +61,11 @@ class PumpManager(
     // the bolus that waits in the queue is sent. Without this, that bolus was given, though it
     // was decided without the insulin found (#5377).
     private val newBolusSeen = mutableMapOf<BluetoothAddress, Boolean>()
+
+    // Pump.pendingBolusCredential of the last released Pump instance of each pump. A bolus whose
+    // outcome stayed unknown has to be recognized by the connection that requests the next bolus,
+    // and that is a new Pump instance (#5359, #5377).
+    private val pendingBolusCredentials = mutableMapOf<BluetoothAddress, PendingBolusCredential>()
 
     /**
      * Stage for when discovery is aborted due to an error.
@@ -421,7 +431,18 @@ class PumpManager(
 
             val bluetoothDevice = bluetoothInterface.getDevice(pumpAddress)
 
-            val pump = Pump(bluetoothDevice, pumpStateStore, initialBasalProfile, newBolusSeen[pumpAddress] ?: false, onEvent)
+            val pendingBolusCredential =
+                if (isPendingBolusCredentialEnabled()) pendingBolusCredentials[pumpAddress] else null
+
+            val pump = Pump(
+                bluetoothDevice,
+                pumpStateStore,
+                initialBasalProfile,
+                newBolusSeen[pumpAddress] ?: false,
+                pendingBolusCredential,
+                onEvent,
+                isPendingBolusCredentialEnabled()
+            )
 
             acquiredPumps[pumpAddress] = pump
 
@@ -444,10 +465,17 @@ class PumpManager(
             }
 
             // An unpaired pump starts again with nothing seen.
-            if (pumpStateStore.hasPumpState(acquiredPumpAddress))
+            if (pumpStateStore.hasPumpState(acquiredPumpAddress)) {
                 newBolusSeen[acquiredPumpAddress] = pump.newBolusSeen
-            else
+                if (isPendingBolusCredentialEnabled()) {
+                    pump.pendingBolusCredential?.let { pendingBolusCredentials[acquiredPumpAddress] = it }
+                } else {
+                    pendingBolusCredentials.remove(acquiredPumpAddress)
+                }
+            } else {
                 newBolusSeen.remove(acquiredPumpAddress)
+                pendingBolusCredentials.remove(acquiredPumpAddress)
+            }
         }
     }
 

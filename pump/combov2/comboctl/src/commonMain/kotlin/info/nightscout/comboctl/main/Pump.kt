@@ -84,6 +84,64 @@ internal fun CMDHistoryEventDetail.isNewBolus() = when (this) {
 /** True if the history delta has an entry that means insulin was given or is being given. */
 internal fun List<ApplicationLayer.CMDHistoryEvent>.containsNewBolus() = any { it.detail.isNewBolus() }
 
+/**
+ * How old a bolus in the history delta may be and still be recognized as the bolus
+ * whose outcome stayed unknown earlier on.
+ */
+internal const val PENDING_BOLUS_MATCH_WINDOW_IN_MS = 60L * 60L * 1000L
+
+/**
+ * What was asked for by the bolus that is currently on its way to the pump.
+ *
+ * The Combo does not tell the client whether a bolus request was carried out when the
+ * connection breaks right after the request. The next history delta then holds that bolus,
+ * and without this record it cannot be told apart from a bolus that was given outside of
+ * AAPS - which is what makes the driver refuse the next bolus (#5359, #5377).
+ *
+ * @property totalAmount Bolus amount that was requested, in 0.1 IU units.
+ * @property requestedAt When the request was sent to the pump.
+ * @property bolusType Which kind of bolus was requested.
+ */
+@OptIn(ExperimentalTime::class)
+data class PendingBolusCredential(
+    val totalAmount: Int,
+    val requestedAt: Instant,
+    val bolusType: CMDDeliverBolusType
+)
+
+/**
+ * Bolus amount this history entry is about, in 0.1 IU units, or null if it is not about a bolus.
+ */
+internal fun CMDHistoryEventDetail.bolusAmountInHistory(): Int? = when (this) {
+    is CMDHistoryEventDetail.QuickBolusRequested     -> bolusAmount
+    is CMDHistoryEventDetail.QuickBolusInfused       -> bolusAmount
+    is CMDHistoryEventDetail.StandardBolusRequested  -> bolusAmount
+    is CMDHistoryEventDetail.StandardBolusInfused    -> bolusAmount
+    is CMDHistoryEventDetail.ExtendedBolusStarted    -> totalBolusAmount
+    is CMDHistoryEventDetail.MultiwaveBolusStarted   -> totalBolusAmount
+
+    else                                             -> null
+}
+
+/**
+ * True if one of the entries is the bolus described by [pending].
+ *
+ * The amount has to match exactly and the entry must not be older than
+ * [PENDING_BOLUS_MATCH_WINDOW_IN_MS]. A "requested" entry counts too: the request may have
+ * reached the pump while the connection broke before the pump reported the infusion.
+ */
+@OptIn(ExperimentalTime::class)
+internal fun List<ApplicationLayer.CMDHistoryEvent>.matchesPendingBolus(
+    pending: PendingBolusCredential,
+    pumpUtcOffset: UtcOffset
+) = any { entry ->
+    val entryAmount = entry.detail.bolusAmountInHistory()
+    (entryAmount != null) &&
+        (entryAmount == pending.totalAmount) &&
+        ((entry.timestamp.toInstant(pumpUtcOffset) - pending.requestedAt).inWholeMilliseconds.absoluteValue <=
+            PENDING_BOLUS_MATCH_WINDOW_IN_MS)
+}
+
 object RTCommandProgressStage {
     /**
      * Basal profile setting stage.
@@ -242,6 +300,8 @@ object RTCommandProgressStage {
  *   of [currentBasalProfile].
  * @param newBolusSeenBefore Initial value of [newBolusSeen], from the
  *   connection before this one.
+ * @param pendingBolusCredentialBefore Bolus whose outcome stayed unknown in
+ *   the connection before this one, if there is one.
  * @param onEvent Callback to inform caller about events that happen
  *   during a connection, like when the battery is going low, or when
  *   a TBR started.
@@ -251,7 +311,14 @@ class Pump(
     private val pumpStateStore: PumpStateStore,
     initialBasalProfile: BasalProfile? = null,
     newBolusSeenBefore: Boolean = false,
-    private val onEvent: (event: Event) -> Unit = { }
+    pendingBolusCredentialBefore: PendingBolusCredential? = null,
+    private val onEvent: (event: Event) -> Unit = { },
+    /**
+     * Whether the bolus in the history delta may be recognized as the one that was requested
+     * earlier with an unknown outcome. Turned off, the driver behaves like upstream master,
+     * which is what makes comparing the two possible.
+     */
+    private val pendingBolusCredentialEnabled: Boolean = true
 ) {
 
     private val pumpIO = PumpIO(pumpStateStore, bluetoothDevice, this::processDisplayFrame, this::packetReceiverExceptionThrown)
@@ -295,6 +362,16 @@ class Pump(
      * can be dropped before the bolus that waits in the queue is sent (#5377).
      */
     var newBolusSeen = newBolusSeenBefore
+        internal set
+
+    /**
+     * What the bolus currently being requested asked the pump for.
+     *
+     * Kept until the history read either finds this bolus or shows that it never reached the
+     * pump, so that a later history delta can tell this bolus apart from one that was given
+     * outside of AAPS (#5359, #5377).
+     */
+    var pendingBolusCredential = pendingBolusCredentialBefore
         internal set
 
     /**
@@ -1795,13 +1872,32 @@ class Pump(
         }
         scanHistoryDeltaForBolusToEmit(historyDeltaBeforeBolus)
         val unknownBolusFound = newBolusSeen || historyDeltaBeforeBolus.containsNewBolus()
+        // A bolus whose outcome stayed unknown is reported by scanHistoryDeltaForBolusToEmit
+        // above, so the upper layer has already accounted for that insulin. It is not an
+        // unknown bolus any more, and refusing this one on top of it would only leave the
+        // user with insulin that was given but cannot be topped up (#5359, #5377).
+        val pendingBolusConfirmed = if (pendingBolusCredentialEnabled) {
+            pendingBolusCredential?.let { pending ->
+                historyDeltaBeforeBolus.matchesPendingBolus(pending, currentPumpUtcOffset!!)
+            } ?: false
+        } else {
+            false
+        }
+        if (pendingBolusConfirmed) {
+            logger(LogLevel.INFO) {
+                "The bolus in the history delta is the one requested earlier whose outcome was " +
+                    "unknown; it was reported to the upper layer, so this bolus is delivered"
+            }
+            pendingBolusCredential = null
+        }
+        val unaccountedBolusFound = unknownBolusFound && !pendingBolusConfirmed
         if (bolusType == CMDDeliverBolusType.STANDARD_BOLUS && standardBolusReason == StandardBolusReason.PRIMING_INFUSION_SET) {
             // A prime or fill is not calculated from IOB, so an unknown bolus is no reason to refuse
             // it. The flag stays, so the next real bolus is still checked (#5379).
-            newBolusSeen = unknownBolusFound
+            newBolusSeen = unaccountedBolusFound
         } else {
             newBolusSeen = false
-            if (unknownBolusFound) {
+            if (unaccountedBolusFound) {
                 logger(LogLevel.ERROR) { "Pump history has a bolus that was not known yet; not delivering this bolus" }
                 throw UnknownBolusInHistoryException(totalBolusAmount)
             }
@@ -1810,6 +1906,18 @@ class Pump(
         // Switch to COMMAND mode for the actual bolus delivery
         // and for tracking the bolus progress below.
         pumpIO.switchMode(PumpIO.Mode.COMMAND)
+
+        // Remember what is asked for before the request goes out: if the connection breaks now,
+        // the pump may still have carried the bolus out, and the next history delta holds it.
+        pendingBolusCredential = if (pendingBolusCredentialEnabled) {
+            PendingBolusCredential(
+                totalAmount = totalBolusAmount,
+                requestedAt = Clock.System.now(),
+                bolusType = bolusType
+            )
+        } else {
+            null
+        }
 
         logger(LogLevel.DEBUG) { "Beginning bolus delivery of ${totalBolusAmount.toStringWithDecimal(1)} IU" }
         val didDeliver = try {
@@ -1829,6 +1937,7 @@ class Pump(
             // an unknown outcome (#5379). Seen on the test Combo, which answered a multiwave bolus
             // with "CMD bolus is not available at the moment".
             logger(LogLevel.ERROR) { "The pump refused the bolus: $e" }
+            pendingBolusCredential = null
             throw BolusNotDeliveredException(totalBolusAmount)
         } catch (e: Exception) {
             // The request may have reached the pump before the connection failed (#5359). It may
@@ -1839,6 +1948,7 @@ class Pump(
         }
         if (!didDeliver) {
             logger(LogLevel.ERROR) { "Bolus delivery did not commence" }
+            pendingBolusCredential = null
             throw BolusNotDeliveredException(totalBolusAmount)
         }
 
@@ -1983,6 +2093,9 @@ class Pump(
                         .also { lastBolusOutcome = BolusOutcome.Unknown(it) }
                 }
                 lastBolusOutcome = BolusOutcome.HistoryRead(cancelledByUser)
+                // The history was read completely, so anything this bolus did is in the delta
+                // above and was reported. The credential has done its job (#5377).
+                pendingBolusCredential = null
 
                 if (historyDelta.isEmpty()) {
                     if (bolusFinishedCompletely) {
