@@ -1,12 +1,12 @@
 package app.aaps.core.ui.compose.preference
 
-import app.aaps.core.keys.interfaces.TextRef
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import app.aaps.core.interfaces.configuration.Config
 import app.aaps.core.interfaces.configuration.ExternalOptions
 import app.aaps.core.interfaces.configuration.InitProgress
+import app.aaps.core.keys.interfaces.AppPlatform
 import app.aaps.core.keys.interfaces.BooleanComposedNonPreferenceKey
 import app.aaps.core.keys.interfaces.BooleanNonPreferenceKey
 import app.aaps.core.keys.interfaces.BooleanPreferenceKey
@@ -26,6 +26,7 @@ import app.aaps.core.keys.interfaces.Preferences
 import app.aaps.core.keys.interfaces.StringComposedNonPreferenceKey
 import app.aaps.core.keys.interfaces.StringNonPreferenceKey
 import app.aaps.core.keys.interfaces.StringPreferenceKey
+import app.aaps.core.keys.interfaces.TextRef
 import app.aaps.core.keys.interfaces.UnitDoublePreferenceKey
 import app.aaps.core.ui.compose.LocalConfig
 import app.aaps.core.ui.compose.LocalPreferences
@@ -134,6 +135,8 @@ private object PreviewPreferences : Preferences {
     override fun allMatchingInts(key: ComposedKey): List<Int> = emptyList()
     override fun isExportableKey(key: String): Boolean = false
     override fun getAllPreferenceKeys(): List<PreferenceKey> = emptyList()
+    override fun getAllKeys(): List<NonPreferenceKey> = emptyList()
+    override fun reloadFromStore() {}
 }
 
 /**
@@ -149,6 +152,8 @@ private object PreviewConfig : Config {
     override val AAPSCLIENT3: Boolean = false
     override val PUMPCONTROL: Boolean = false
     override val PUMPDRIVERS: Boolean = true
+    // A preview draws every row, so it claims the platform that restricts the fewest of them.
+    override val platform: AppPlatform = AppPlatform.Android
     override val FLAVOR: String = "full"
     override val VERSION_NAME: String = "preview"
     override val HEAD: String = ""
@@ -169,10 +174,13 @@ private object PreviewConfig : Config {
     override fun initCompleted() {}
     override fun initFailed(error: String) {}
     override fun showInitSnackbar(message: String) {}
+    override fun beginReconfiguring() {}
+    override fun endReconfiguring() {}
 
     override fun isDev(): Boolean = false
     override fun isEngineeringModeOrRelease(): Boolean = true
     override fun isEngineeringMode(): Boolean = false
     override fun isEnabled(option: ExternalOptions): Boolean = false
+    override fun useOnce(option: ExternalOptions): Boolean = false
 }
 

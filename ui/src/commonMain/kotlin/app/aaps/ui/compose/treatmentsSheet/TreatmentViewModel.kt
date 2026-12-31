@@ -8,20 +8,23 @@ import app.aaps.core.data.model.RM
 import app.aaps.core.interfaces.InterfacesStrings
 import app.aaps.core.interfaces.aps.Loop
 import app.aaps.core.interfaces.configuration.Config
+import app.aaps.core.interfaces.configuration.appInitializedFlow
 import app.aaps.core.interfaces.constraints.ConstraintsChecker
 import app.aaps.core.interfaces.iob.IobCobCalculator
 import app.aaps.core.interfaces.logging.AAPSLogger
 import app.aaps.core.interfaces.navigation.ElementType
 import app.aaps.core.interfaces.plugin.ActivePlugin
+import app.aaps.core.interfaces.plugin.PluginBase
 import app.aaps.core.interfaces.profile.Profile
 import app.aaps.core.interfaces.profile.ProfileFunction
 import app.aaps.core.interfaces.pump.Pump
-import app.aaps.core.interfaces.pump.defs.determineCorrectBolusStepSize
 import app.aaps.core.interfaces.resources.TextResolver
 import app.aaps.core.interfaces.rx.bus.RxBus
 import app.aaps.core.interfaces.rx.events.EventRefreshOverview
-import app.aaps.core.interfaces.source.DexcomBoyda
+import app.aaps.core.interfaces.source.activeBgSourceOrNull
+import app.aaps.core.interfaces.utils.Round
 import app.aaps.core.keys.BooleanKey
+import app.aaps.core.keys.StringNonKey
 import app.aaps.core.keys.interfaces.Preferences
 import app.aaps.core.objects.constraints.ConstraintObject
 import app.aaps.core.objects.wizard.QuickWizard
@@ -36,7 +39,6 @@ import dev.zacsweers.metro.ContributesIntoMap
 import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.binding
 import dev.zacsweers.metrox.viewmodel.ViewModelKey
-import kotlin.math.abs
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -53,7 +55,8 @@ import kotlinx.coroutines.launch
 @ContributesIntoMap(AppScope::class, binding = binding<ViewModel>())
 @ViewModelKey
 @Stable
-class TreatmentViewModel @Inject constructor(
+@Inject
+class TreatmentViewModel(
     private val rh: TextResolver,
     private val preferences: Preferences,
     private val activePlugin: ActivePlugin,
@@ -65,7 +68,6 @@ class TreatmentViewModel @Inject constructor(
     private val quickWizard: QuickWizard,
     private val rxBus: RxBus,
     private val aapsLogger: AAPSLogger,
-    private val dexcomBoyda: DexcomBoyda,
     private val elementAvailability: ElementAvailability
 ) : ViewModel() {
 
@@ -81,6 +83,8 @@ class TreatmentViewModel @Inject constructor(
         merge(
             preferences.observe(BooleanKey.OverviewShowCgmButton).drop(1).map {},
             preferences.observe(BooleanKey.OverviewShowCalibrationButton).drop(1).map {},
+            // On a client: the master's calibration mode arrived or changed
+            preferences.observe(StringNonKey.MasterCalibrationMode).drop(1).map {},
             preferences.observe(BooleanKey.OverviewShowTreatmentButton).drop(1).map {},
             preferences.observe(BooleanKey.OverviewShowInsulinButton).drop(1).map {},
             preferences.observe(BooleanKey.OverviewShowCarbsButton).drop(1).map {},
@@ -88,6 +92,8 @@ class TreatmentViewModel @Inject constructor(
             preferences.observe(BooleanKey.GeneralSimpleMode).drop(1).map {},
             // QuickWizard entries changed (local edit or synced from the main phone).
             quickWizard.changes.drop(1).map {},
+            // App init completed (or a settings import ended): the QuickWizard items are built only then.
+            config.appInitializedFlow.drop(1).map {},
         ).onEach { refreshState() }.launchIn(viewModelScope)
         rxBus.toFlow(EventRefreshOverview::class)
             .onEach { refreshState() }.launchIn(viewModelScope)
@@ -95,15 +101,16 @@ class TreatmentViewModel @Inject constructor(
 
     fun refreshState() {
         viewModelScope.launch {
-            val isDexcomSource = dexcomBoyda.isEnabled()
-
             val quickWizardItems = buildQuickWizardItems()
 
-            // Check element availability (plugin-dependent) + user preference
-            val showCgm = elementAvailability.isAvailable(ElementType.CGM_XDRIP) && preferences.get(BooleanKey.OverviewShowCgmButton)
+            // Check element availability (plugin-dependent) + user preference. CGM follows the active BG source:
+            // a CGM driver's screen or the vendor app, shown with that source's own icon.
+            val showCgm = elementAvailability.isAvailable(ElementType.CGM) && preferences.get(BooleanKey.OverviewShowCgmButton)
+            val cgmIcon = (activePlugin.activeBgSourceOrNull() as? PluginBase)?.pluginDescription?.icon
             val showCalibration = elementAvailability.isAvailable(ElementType.CALIBRATION)
                 && iobCobCalculator.ads.actualBg() != null
-                && (elementAvailability.isCalibrationOverrideActive() || preferences.get(BooleanKey.OverviewShowCalibrationButton))
+                && (elementAvailability.isCalibrationOverrideActive() || elementAvailability.isCalibrationByMasterSource() ||
+                    preferences.get(BooleanKey.OverviewShowCalibrationButton))
             val showTreatment = preferences.get(BooleanKey.OverviewShowTreatmentButton)
             val showInsulin = preferences.get(BooleanKey.OverviewShowInsulinButton)
             val showCarbs = preferences.get(BooleanKey.OverviewShowCarbsButton)
@@ -119,7 +126,7 @@ class TreatmentViewModel @Inject constructor(
                     showInsulin = showInsulin,
                     showCarbs = showCarbs,
                     showCalculator = showCalculator,
-                    isDexcomSource = isDexcomSource,
+                    cgmIcon = cgmIcon,
                     quickWizardItems = quickWizardItems,
                     showSettingsIcon = showSettingsIcon
                 )
@@ -130,6 +137,11 @@ class TreatmentViewModel @Inject constructor(
     private suspend fun buildQuickWizardItems(): List<QuickWizardItem> {
         val activeEntries = quickWizard.list().filter { it.isActive() }
         if (activeEntries.isEmpty()) return emptyList()
+        // Read and calculate nothing before app init completes; setupEventListeners refreshes as soon as it
+        // has. Until then activePlugin.activeAPS is null, and a profile read now keeps that null: ProfileSealed
+        // takes the APS when it is built. Checking just before doCalc() was not enough, because the profile
+        // was read before that check, and it reached ProfileSealed's "APS not defined" guard (crash at start).
+        if (!config.appInitialized) return emptyList()
 
         val lastBG = iobCobCalculator.ads.lastBg()
         val profile = profileFunction.getProfile()
@@ -161,8 +173,7 @@ class TreatmentViewModel @Inject constructor(
             return QuickWizardItem(guid = guid, buttonText = buttonText, mode = entry.mode().value, detail = detail, disabledReason = disabledReason)
 
         val insulinAfterConstraints = constraintChecker.applyBolusConstraints(ConstraintObject(entry.insulin(), aapsLogger)).value()
-        val minStep = pump.pumpDescription.pumpType.determineCorrectBolusStepSize(insulinAfterConstraints)
-        if (abs(insulinAfterConstraints - entry.insulin()) >= minStep)
+        if (Round.isMoreThanRounding(entry.insulin(), insulinAfterConstraints, pump.bolusStepSize(insulinAfterConstraints)))
             return QuickWizardItem(guid = guid, buttonText = buttonText, mode = entry.mode().value, detail = detail, disabledReason = rh.gs(UiStrings.insulin_constraint_violation))
 
         return QuickWizardItem(guid = guid, buttonText = buttonText, mode = entry.mode().value, detail = detail, isEnabled = true)
@@ -175,6 +186,10 @@ class TreatmentViewModel @Inject constructor(
 
         val carbsAfterConstraints = constraintChecker.applyCarbsConstraints(ConstraintObject(entry.carbs(), aapsLogger)).value()
         if (carbsAfterConstraints != entry.carbs())
+            return QuickWizardItem(guid = guid, buttonText = buttonText, mode = entry.mode().value, detail = detail, disabledReason = rh.gs(UiStrings.carbs_constraint_violation))
+        // The eCarbs amount is stored in the preset, so the limit may have been lowered since it was entered.
+        val eCarbs = entry.eCarbsGrams()
+        if (constraintChecker.applyCarbsConstraints(ConstraintObject(eCarbs, aapsLogger)).value() != eCarbs)
             return QuickWizardItem(guid = guid, buttonText = buttonText, mode = entry.mode().value, detail = detail, disabledReason = rh.gs(UiStrings.carbs_constraint_violation))
 
         return QuickWizardItem(guid = guid, buttonText = buttonText, mode = entry.mode().value, detail = detail, isEnabled = true)
@@ -192,10 +207,7 @@ class TreatmentViewModel @Inject constructor(
         val guid = entry.guid()
 
         val globalReason = when {
-            // Before app init completes, activePlugin.activeAPS is still null, so the profile's `aps` is
-            // null and doCalc() would hit ProfileSealed's "APS not defined" guard (early-boot crash).
-            // Mirror the appInitialized gate the bolus path already has (WizardBolusExecutorImpl).
-            !config.appInitialized                   -> rh.gs(CoreUiStrings.initializing)
+            // App init is checked in buildQuickWizardItems, before the profile is read.
             lastBG == null                           -> rh.gs(CoreUiStrings.wizard_no_actual_bg)
             profile == null                          -> rh.gs(CoreUiStrings.noprofile)
             !pump.isInitialized()                    -> rh.gs(CoreUiStrings.pump_not_initialized_profile_not_set)
@@ -210,14 +222,20 @@ class TreatmentViewModel @Inject constructor(
         if (wizard.calculatedTotalInsulin <= 0.0)
             return QuickWizardItem(guid = guid, buttonText = buttonText, mode = entry.mode().value, disabledReason = rh.gs(UiStrings.wizard_no_insulin_required))
 
-        val detail = rh.gs(InterfacesStrings.format_carbs, entry.carbs()) +
-            " " + rh.gs(InterfacesStrings.format_insulin_units, wizard.calculatedTotalInsulin)
+        val detail = rh.gs(
+            CoreUiStrings.value_with_unit,
+            rh.gs(InterfacesStrings.format_carbs, entry.carbs()),
+            rh.gs(InterfacesStrings.format_insulin_units, wizard.calculatedTotalInsulin)
+        )
 
         val carbsAfterConstraints = constraintChecker.applyCarbsConstraints(ConstraintObject(entry.carbs(), aapsLogger)).value()
         if (carbsAfterConstraints != entry.carbs())
             return QuickWizardItem(guid = guid, buttonText = buttonText, mode = entry.mode().value, detail = detail, disabledReason = rh.gs(UiStrings.carbs_constraint_violation))
-        val minStep = pump.pumpDescription.pumpType.determineCorrectBolusStepSize(wizard.insulinAfterConstraints)
-        if (abs(wizard.insulinAfterConstraints - wizard.calculatedTotalInsulin) >= minStep)
+        // The eCarbs amount is stored in the preset, so the limit may have been lowered since it was entered.
+        val eCarbs = entry.eCarbsGrams()
+        if (constraintChecker.applyCarbsConstraints(ConstraintObject(eCarbs, aapsLogger)).value() != eCarbs)
+            return QuickWizardItem(guid = guid, buttonText = buttonText, mode = entry.mode().value, detail = detail, disabledReason = rh.gs(UiStrings.carbs_constraint_violation))
+        if (Round.isMoreThanRounding(wizard.calculatedTotalInsulin, wizard.insulinAfterConstraints, pump.bolusStepSize(wizard.insulinAfterConstraints)))
             return QuickWizardItem(guid = guid, buttonText = buttonText, mode = entry.mode().value, detail = detail, disabledReason = rh.gs(UiStrings.insulin_constraint_violation))
 
         return QuickWizardItem(guid = guid, buttonText = buttonText, mode = entry.mode().value, detail = detail, isEnabled = true)

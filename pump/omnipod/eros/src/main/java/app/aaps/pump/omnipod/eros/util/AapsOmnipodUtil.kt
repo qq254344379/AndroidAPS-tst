@@ -1,7 +1,8 @@
 package app.aaps.pump.omnipod.eros.util
 
 import app.aaps.core.interfaces.resources.ResourceHelper
-import app.aaps.pump.omnipod.common.R
+import app.aaps.pump.omnipod.common.R as CommonR
+import app.aaps.pump.omnipod.eros.R
 import app.aaps.pump.omnipod.eros.driver.definition.AlertType
 import app.aaps.pump.omnipod.eros.driver.manager.ErosPodStateManager
 import com.google.gson.Gson
@@ -9,12 +10,12 @@ import com.google.gson.GsonBuilder
 import com.google.gson.JsonDeserializer
 import com.google.gson.JsonPrimitive
 import com.google.gson.JsonSerializer
+import dev.zacsweers.metro.AppScope
+import dev.zacsweers.metro.Inject
+import dev.zacsweers.metro.SingleIn
 import org.joda.time.DateTime
 import org.joda.time.DateTimeZone
 import org.joda.time.format.ISODateTimeFormat
-import dev.zacsweers.metro.Inject
-import dev.zacsweers.metro.AppScope
-import dev.zacsweers.metro.SingleIn
 
 /**
  * Created by andy on 4/8/19. Was Java.
@@ -22,7 +23,8 @@ import dev.zacsweers.metro.SingleIn
  * swapping the serializer would change what is written to disk.
  */
 @SingleIn(AppScope::class)
-class AapsOmnipodUtil @Inject constructor(
+@Inject
+class AapsOmnipodUtil(
     private val rh: ResourceHelper
 ) {
 
@@ -56,13 +58,13 @@ class AapsOmnipodUtil @Inject constructor(
         }
 
     private fun translateAlertType(alertType: AlertType?): String = when (alertType) {
-        null                                  -> rh.gs(R.string.omnipod_common_alert_unknown_alert)
-        AlertType.FINISH_PAIRING_REMINDER     -> rh.gs(R.string.omnipod_common_alert_finish_pairing_reminder)
-        AlertType.FINISH_SETUP_REMINDER       -> rh.gs(R.string.omnipod_common_alert_finish_setup_reminder_reminder)
-        AlertType.EXPIRATION_ALERT            -> rh.gs(R.string.omnipod_common_alert_expiration)
-        AlertType.EXPIRATION_ADVISORY_ALERT   -> rh.gs(R.string.omnipod_common_alert_expiration_advisory)
-        AlertType.SHUTDOWN_IMMINENT_ALARM     -> rh.gs(R.string.omnipod_common_alert_shutdown_imminent)
-        AlertType.LOW_RESERVOIR_ALERT         -> rh.gs(R.string.omnipod_common_alert_low_reservoir)
+        null                                  -> rh.gs(CommonR.string.omnipod_common_alert_unknown_alert)
+        AlertType.FINISH_PAIRING_REMINDER     -> rh.gs(R.string.omnipod_eros_alert_finish_pairing_reminder)
+        AlertType.FINISH_SETUP_REMINDER       -> rh.gs(R.string.omnipod_eros_alert_finish_setup_reminder_reminder)
+        AlertType.EXPIRATION_ALERT            -> rh.gs(CommonR.string.omnipod_common_alert_expiration)
+        AlertType.EXPIRATION_ADVISORY_ALERT   -> rh.gs(CommonR.string.omnipod_common_alert_expiration_advisory)
+        AlertType.SHUTDOWN_IMMINENT_ALARM     -> rh.gs(CommonR.string.omnipod_common_alert_shutdown_imminent)
+        AlertType.LOW_RESERVOIR_ALERT         -> rh.gs(CommonR.string.omnipod_common_alert_low_reservoir)
         else                                  -> alertType.name
     }
 }

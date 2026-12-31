@@ -1,6 +1,6 @@
-import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
+
 plugins {
     kotlin("multiplatform")
     // Metro, because this module does not only link the migrated code, it builds a graph from it.
@@ -41,7 +41,29 @@ val migratedModules = listOf(
     ":plugins:sensitivity",
     ":plugins:smoothing",
     ":plugins:source",
+    ":plugins:source:dexcomg7",
+    ":plugins:source:dexcomg7:driver",
+    ":plugins:source:dexcomg7:emulator",
+    ":plugins:source:dexcomg7:libkeks",
+    ":plugins:source:eversense",
+    ":plugins:source:libre2",
     ":plugins:sync",
+    ":pump:carelevo",
+    ":pump:carelevo:emulator",
+    ":pump:carelevo:protocol",
+    ":pump:dana:common",
+    ":pump:dana:danars",
+    ":pump:dana:danars:emulator",
+    ":pump:diaconn",
+    ":pump:diaconn:emulator",
+    ":pump:equil",
+    ":pump:equil:emulator",
+    ":pump:equil:protocol",
+    ":pump:omnipod:common",
+    ":pump:omnipod:dash",
+    ":pump:omnipod:emulator",
+    ":pump:omnipod:omnipod5",
+    ":pump:common",
     ":pump:virtual",
     ":shared:clientbindings",
     ":shared:impl",
@@ -57,8 +79,10 @@ val migratedModules = listOf(
 // `int32_t __objc_no`. Those are now ALWAYS and NEVER.
 //
 // Swift callers see every exported name at once, so a Kotlin class can shadow a system type. AAPS
-// has a `Scene`, which hides SwiftUI's, and the app writes `SwiftUI.Scene` to say which it means. A
-// real app would export a smaller, chosen surface instead of all fourteen modules.
+// has a `Scene`, which hides SwiftUI's, and the app writes `SwiftUI.Scene` to say which it means. The
+// Dexcom G7 login has a `Context`, so `ClientApp.swift` writes `Self.Context`. The
+// iOS CI does not compile the Swift code: after adding a module here, build the app in Xcode once. A
+// real app would export a smaller, chosen surface instead of every module.
 val exportMigratedApi = true
 
 // Fails the build when a module gains iOS targets and is not listed above.
@@ -82,10 +106,13 @@ val checkMigratedModules = tasks.register("checkMigratedModules") {
         val withIosTargets = buildFiles
             // Skip comment lines: a doc line that merely mentions the target used to count as
             // declaring it, which is how a KDoc in :appshell once made this fail.
+            // A module builds for iOS when it declares the target itself, or applies
+            // kmp-android-library, which declares it for the module.
             .filter { f ->
                 f.readLines().any { line ->
                     val t = line.trimStart()
-                    !t.startsWith("//") && !t.startsWith("*") && !t.startsWith("/*") && t.contains("iosArm64()")
+                    !t.startsWith("//") && !t.startsWith("*") && !t.startsWith("/*") &&
+                        (t.contains("iosArm64()") || t.contains("id(\"kmp-android-library\")"))
                 }
             }
             .map { ":" + it.parentFile.relativeTo(rootDir).invariantSeparatorsPath.replace('/', ':') }
@@ -111,29 +138,33 @@ val checkMigratedModules = tasks.register("checkMigratedModules") {
 tasks.matching { it.name.startsWith("linkDebugFramework") }.configureEach { dependsOn(checkMigratedModules) }
 
 /**
- * Which module owns which strings, generated rather than hand written.
+ * The same build stamp `:app` puts in BuildConfig.BUILDVERSION: short commit and date.
  *
- * The list is `StringOwnerModules.ALL`, shared with `:app` and the desktop shell, so the three
- * platforms cannot drift - which they had: the desktop copy carried five of sixteen modules.
+ * Takes the commit from [gitHead] rather than asking git again, so the stamp and
+ * `GeneratedBuildInfo.HEAD` can never disagree about which commit this is. They did: this had its
+ * own copy of the call that ignored the exit code, so a build outside a work tree stamped itself
+ * "-2026.11.03" with no commit at all while HEAD correctly said the commit was unknown.
  */
+fun buildStamp(): String = gitHead() + "-" + SimpleDateFormat("yyyy.MM.dd").format(Date())
 
-/** The same build stamp `:app` puts in BuildConfig.BUILDVERSION: short commit and date. */
-fun buildStamp(): String {
-    val commit = try {
-        val out = File.createTempFile("git-build", "")
-        ProcessBuilder("git", "describe", "--always", "--abbrev=7").redirectOutput(out).start().waitFor()
-        out.readText().trim()
-    } catch (_: Exception) {
-        "NoGitSystemAvailable"
-    }
-    return "$commit-" + SimpleDateFormat("yyyy.MM.dd").format(Date())
-}
+/**
+ * The short commit, the same shape `:app` puts in BuildConfig.HEAD. From buildSrc `Git.kt`, shared
+ * with the other shells, so it excludes the `ios-testflight-*` tags too: such a tag names one past
+ * submission, not this build.
+ */
+fun gitHead(): String = providers.gitDescribe()
+
 /** The version this build reports, from the same constant the Android app uses. */
 val generateIosBuildInfo = tasks.register<GenerateBuildInfoTask>("generateIosBuildInfo") {
     version.set(Versions.appVersion)
     buildStamp.set(buildStamp())
     platform.set("iOS")
     packageName.set("app.aaps.ios.shell.config")
+    // So a crash report names the commit, the repository and whether the tree was clean - the three
+    // things that tell an upstream report from a fork's. Android has sent these since 2019.
+    head.set(gitHead())
+    gitRemote.set(providers.gitRemoteUrl())
+    committed.set(providers.gitAllCommitted())
     outputDir.set(layout.buildDirectory.dir("generated/buildInfo"))
 }
 
@@ -147,10 +178,21 @@ val generateIosBuildInfo = tasks.register<GenerateBuildInfoTask>("generateIosBui
 val generateIosVersionXcconfig = tasks.register<GenerateVersionXcconfigTask>("generateIosVersionXcconfig") {
     version.set(Versions.appVersion)
     buildNumber.set(GenerateVersionXcconfigTask.buildNumberFor(System.currentTimeMillis()))
+    // Read, not written: the task checks that the version typed into the targets as the fallback
+    // still matches this one, because nothing else would notice when they drift apart.
+    projectFile.set(layout.projectDirectory.file("../app/AAPSClient.xcodeproj/project.pbxproj"))
+    // Hard failure on CI, a warning on a developer's machine. Every CI provider sets this.
+    strict.set(providers.environmentVariable("CI").map { it.isNotBlank() }.orElse(false))
     outputFile.set(layout.projectDirectory.file("../app/Version.xcconfig"))
     outputs.upToDateWhen { false } // the build number is the clock; never reuse a previous run
 }
 
+/**
+ * Which module owns which strings, generated rather than hand written.
+ *
+ * The list is `StringOwnerModules.ALL`, shared with `:app` and the desktop shell, so the three
+ * platforms cannot drift - which they had: the desktop copy carried five of sixteen modules.
+ */
 val generateIosStringOwners = tasks.register<GenerateStringOwnerRegistryTask>("generateIosStringOwners") {
     owners.set(StringOwnerModules.ALL)
     packageName.set("app.aaps.ios.shell.di")
@@ -187,10 +229,10 @@ kotlin {
                 migratedModules.forEach { api(project.dependencies.project(it)) }
 
                 // Named here rather than inherited, so the iOS parts of Compose are in the link.
-                implementation(libs.cmp.runtime)
-                implementation(libs.cmp.foundation)
-                implementation(libs.cmp.ui)
-                implementation(libs.cmp.material3)
+                implementation(libs.jetbrains.compose.runtime)
+                implementation(libs.jetbrains.compose.foundation)
+                implementation(libs.jetbrains.compose.ui)
+                implementation(libs.jetbrains.compose.material3)
             }
         }
 

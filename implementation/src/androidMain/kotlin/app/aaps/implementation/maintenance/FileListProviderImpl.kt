@@ -3,6 +3,7 @@ package app.aaps.implementation.maintenance
 import android.content.Context
 import android.net.Uri
 import android.os.Environment
+import android.provider.DocumentsContract
 import androidx.core.net.toUri
 import androidx.documentfile.provider.DocumentFile
 import app.aaps.core.interfaces.configuration.Config
@@ -26,24 +27,25 @@ import app.aaps.implementation.R
 import app.aaps.implementation.maintenance.data.PrefsStatusImpl
 import app.aaps.implementation.maintenance.formats.EncryptedPrefsFormat
 import app.aaps.shared.impl.weardata.ZipWatchfaceFormat
+import dev.zacsweers.metro.AppScope
+import dev.zacsweers.metro.ContributesBinding
+import dev.zacsweers.metro.Inject
+import dev.zacsweers.metro.SingleIn
+import dev.zacsweers.metro.binding
 import org.joda.time.DateTime
 import org.joda.time.Days
 import org.joda.time.Hours
 import org.joda.time.LocalDateTime
 import org.joda.time.format.DateTimeFormat
 import java.io.File
-import dev.zacsweers.metro.AppScope
-import dev.zacsweers.metro.ContributesBinding
-import dev.zacsweers.metro.binding
-import dev.zacsweers.metro.SingleIn
-import dev.zacsweers.metro.Inject
 import kotlin.math.abs
 
 @Suppress("SpellCheckingInspection")
 @ContributesBinding(AppScope::class)
 @ContributesBinding(AppScope::class, binding = binding<PrefsFileInfo>())
 @SingleIn(AppScope::class)
-class FileListProviderImpl @Inject constructor(
+@Inject
+class FileListProviderImpl(
     private val rh: ResourceHelper,
     private val config: () -> Config,
     private val encryptedPrefsFormat: EncryptedPrefsFormat,
@@ -65,6 +67,7 @@ class FileListProviderImpl @Inject constructor(
     companion object {
 
         private const val IMPORT_AGE_NOT_YET_OLD_DAYS = 60
+        private const val PREFERENCE_FILE_EXTENSION = ".json"
     }
 
     /**
@@ -76,7 +79,7 @@ class FileListProviderImpl @Inject constructor(
 
         try {
             // searching dedicated dir, only for new JSON format
-            ensurePreferenceDirExists()?.listFiles()?.filter { it.isFile && it.name?.endsWith(".json") == true }?.forEach {
+            ensurePreferenceDirExists()?.listFiles()?.filter { it.isFile && it.name?.endsWith(PREFERENCE_FILE_EXTENSION) == true }?.forEach {
                 val content = storage.getFileContents(context.contentResolver, it)
                 if (encryptedPrefsFormat.isPreferencesFile(it, content)) {
                     prefFiles.add(PrefsFile(it.name ?: "UNKNOWN", content, metadataFor(content)))
@@ -177,11 +180,15 @@ class FileListProviderImpl @Inject constructor(
         return resultPath
     }
 
-    override fun newPreferenceFile(): DocumentFile? {
+    override fun newPreferenceFileName(): String {
         val timeLocal = LocalDateTime.now().toString(DateTimeFormat.forPattern("yyyy-MM-dd'_'HHmmss"))
-        val dir = ensurePreferenceDirExists()
-        return dir?.createFile("application/json", timeLocal + "_" + config().FLAVOR)
+        return timeLocal + "_" + config().FLAVOR + PREFERENCE_FILE_EXTENSION
     }
+
+    // The name goes without the extension: the storage adds the one that goes with the type. With
+    // the extension in the name, some storages add it a second time.
+    override fun newPreferenceFile(name: String): DocumentFile? =
+        ensurePreferenceDirExists()?.createFile("application/json", name.removeSuffix(PREFERENCE_FILE_EXTENSION))
 
     override fun newExportCsvFile(): DocumentFile? {
         val timeLocal = LocalDateTime.now().toString(DateTimeFormat.forPattern("yyyy-MM-dd'_'HHmmss"))
@@ -278,5 +285,33 @@ class FileListProviderImpl @Inject constructor(
         return context.contentResolver.persistedUriPermissions.any {
             it.uri == uri && it.isReadPermission && it.isWritePermission
         }
+    }
+
+    override fun directoryPath(): String? {
+        val uriString = preferences().getIfExists(StringKey.AapsDirectoryUri)
+        if (uriString.isNullOrEmpty()) return null
+        val uri = uriString.toUri()
+        // A tree from another storage provider may have no document id; its folder name is still better than a content URI.
+        val documentId = runCatching { DocumentsContract.getTreeDocumentId(uri) }.getOrNull()
+        return documentId?.let { treeDocumentIdToPath(it) }
+            ?: runCatching { DocumentFile.fromTreeUri(context, uri)?.name }.getOrNull()
+            ?: uriString
+    }
+}
+
+/**
+ * Turns a Storage Access Framework tree document id into a path the user recognises.
+ *
+ * Internal storage ids look like `primary:Documents/AAPS`, which becomes `Documents/AAPS`. Other
+ * volumes (an SD card is `1234-5678:AAPS`) keep the volume part, because it tells the user which
+ * card. The root of internal storage has an empty path and is shown as `/`.
+ */
+internal fun treeDocumentIdToPath(documentId: String): String {
+    val volume = documentId.substringBefore(':', missingDelimiterValue = "")
+    val path = documentId.substringAfter(':')
+    return when {
+        volume != "primary" -> documentId
+        path.isEmpty()      -> "/"
+        else                -> path
     }
 }

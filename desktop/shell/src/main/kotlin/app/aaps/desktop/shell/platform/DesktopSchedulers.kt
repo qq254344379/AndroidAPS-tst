@@ -6,8 +6,14 @@ import app.aaps.core.interfaces.logging.AAPSLogger
 import app.aaps.core.interfaces.logging.LTag
 import app.aaps.core.interfaces.notifications.NotificationId
 import app.aaps.core.interfaces.notifications.NotificationManager
+import app.aaps.core.interfaces.resources.TextResolver
+import app.aaps.core.interfaces.utils.DateUtil
+import app.aaps.core.ui.CoreUiStrings
+import app.aaps.implementation.alerts.EatReminderAlarm
 import app.aaps.implementation.scenes.SceneExpiryRunner
 import app.aaps.implementation.scenes.SceneExpiryScheduler
+import app.aaps.plugins.aps.loop.runningMode.RunningModeExpiryJob
+import app.aaps.plugins.aps.loop.runningMode.RunningModeExpiryTimer
 import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.ContributesBinding
 import dev.zacsweers.metro.Inject
@@ -30,7 +36,8 @@ import kotlinx.coroutines.launch
  */
 @ContributesBinding(AppScope::class)
 @SingleIn(AppScope::class)
-class DesktopReminderScheduler @Inject constructor(
+@Inject
+class DesktopReminderScheduler(
     private val aapsLogger: AAPSLogger,
     private val notificationManager: NotificationManager,
     @ApplicationScope private val scope: CoroutineScope
@@ -42,6 +49,42 @@ class DesktopReminderScheduler @Inject constructor(
             delay(seconds * 1000L)
             notificationManager.post(NotificationId.TOAST_ALARM, text)
         }
+    }
+}
+
+/**
+ * The "time to eat" alarm, as a coroutine that waits and then posts, like [DesktopReminderScheduler].
+ *
+ * The wait lives in this process, so closing AAPS forgets it. At the next start `EatReminder.restore` sets it
+ * again when the end is still ahead. One alarm at a time; scheduling again replaces it.
+ */
+@ContributesBinding(AppScope::class)
+@SingleIn(AppScope::class)
+@Inject
+class DesktopEatReminderAlarm(
+    private val aapsLogger: AAPSLogger,
+    private val notificationManager: NotificationManager,
+    private val rh: TextResolver,
+    private val dateUtil: DateUtil,
+    @ApplicationScope private val scope: CoroutineScope
+) : EatReminderAlarm {
+
+    private var pending: Job? = null
+
+    override fun schedule(startedAt: Long, endsAt: Long): Boolean {
+        cancel()
+        val delayMs = endsAt - dateUtil.now()
+        aapsLogger.debug(LTag.CORE, "Eat reminder in ${delayMs}ms")
+        pending = scope.launch {
+            delay(delayMs)
+            notificationManager.post(NotificationId.TOAST_ALARM, rh.gs(CoreUiStrings.eat_reminder_title))
+        }
+        return true
+    }
+
+    override fun cancel() {
+        pending?.cancel()
+        pending = null
     }
 }
 
@@ -64,7 +107,8 @@ class DesktopReminderScheduler @Inject constructor(
  * **The runner is looked up when it is needed, not when the graph is built.** There is a cycle
  * otherwise, and a real one: `SceneExpiryRunner` needs `SceneExecutor`, which needs this scheduler
  * back. Android never meets it because WorkManager constructs the runner itself, so it is not a
- * graph node there - the same reason `LazyCalculationExecutor` exists. Deferring is safe rather than
+ * graph node there. It is the same kind of cycle that `LazyCalculationExecutor` breaks for the
+ * calculation, on every platform. Deferring is safe rather than
  * merely convenient: nothing is resolved while the graph is assembled, and the first lookup happens
  * when a scene actually expires, by which time every object in the loop exists.
  *
@@ -73,7 +117,8 @@ class DesktopReminderScheduler @Inject constructor(
  */
 @ContributesBinding(AppScope::class)
 @SingleIn(AppScope::class)
-class DesktopSceneExpiryScheduler @Inject constructor(
+@Inject
+class DesktopSceneExpiryScheduler(
     private val aapsLogger: AAPSLogger,
     private val expiryRunner: () -> SceneExpiryRunner,
     @ApplicationScope private val scope: CoroutineScope
@@ -88,6 +133,43 @@ class DesktopSceneExpiryScheduler @Inject constructor(
             delay(delayMs)
             val outcome = expiryRunner().run(sceneName)
             aapsLogger.debug(LTag.CORE, "Scene '$sceneName' expiry finished: $outcome")
+        }
+    }
+
+    override fun cancel() {
+        pending?.cancel()
+        pending = null
+    }
+}
+
+/**
+ * Runs [RunningModeExpiryJob] at the end of a temporary running mode, as a coroutine that waits, like
+ * [DesktopSceneExpiryScheduler].
+ *
+ * The scheduler that calls this works only on a device that drives the pump, which this client never is.
+ * It is real all the same, so nothing on this platform pretends to do work it does not do.
+ *
+ * The wait lives in this process. When AAPS is closed before the mode ends, the next start schedules the
+ * end again from the database, and an end that is already past is handled there. The job is looked up when
+ * it runs, not when the graph is built, for the same reason as the scene runner above.
+ */
+@ContributesBinding(AppScope::class)
+@SingleIn(AppScope::class)
+@Inject
+class DesktopRunningModeExpiryTimer(
+    private val aapsLogger: AAPSLogger,
+    private val expiryJob: () -> RunningModeExpiryJob,
+    @ApplicationScope private val scope: CoroutineScope
+) : RunningModeExpiryTimer {
+
+    private var pending: Job? = null
+
+    override fun schedule(delayMs: Long) {
+        cancel()
+        aapsLogger.debug(LTag.APS, "Running mode ends in ${delayMs}ms")
+        pending = scope.launch {
+            delay(delayMs)
+            expiryJob().run()
         }
     }
 

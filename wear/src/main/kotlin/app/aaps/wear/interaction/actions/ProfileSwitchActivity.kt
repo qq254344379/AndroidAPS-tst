@@ -1,6 +1,5 @@
 package app.aaps.wear.interaction.actions
 
-import android.content.Intent
 import android.os.Bundle
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.clickable
@@ -29,7 +28,6 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.wear.activity.ConfirmationActivity
 import androidx.wear.compose.foundation.pager.HorizontalPager
 import androidx.wear.compose.foundation.pager.rememberPagerState
 import androidx.wear.compose.material3.HorizontalPageIndicator
@@ -42,10 +40,10 @@ import app.aaps.core.interfaces.rx.bus.RxBus
 import app.aaps.core.interfaces.rx.events.EventWearToMobile
 import app.aaps.core.interfaces.rx.weardata.EventData.ActionProfileSwitchPreCheck
 import app.aaps.wear.R
-import app.aaps.wear.di.WearMetroActivity
 import dev.zacsweers.metro.Inject
+import app.aaps.core.interfaces.R as InterfacesR
 
-class ProfileSwitchActivity : WearMetroActivity() {
+class ProfileSwitchActivity : RequestDialogActivity() {
 
     @Inject lateinit var rxBus: RxBus
 
@@ -134,13 +132,7 @@ class ProfileSwitchActivity : WearMetroActivity() {
 
     private fun confirmProfileSwitch(timeshift: Int, percentage: Int, duration: Int) {
         rxBus.send(EventWearToMobile(ActionProfileSwitchPreCheck(timeshift, percentage, duration)))
-        startActivity(
-            Intent(this, ConfirmationActivity::class.java).apply {
-                putExtra(ConfirmationActivity.EXTRA_ANIMATION_TYPE, ConfirmationActivity.SUCCESS_ANIMATION)
-                putExtra(ConfirmationActivity.EXTRA_MESSAGE, getString(R.string.action_profile_switch_confirmation))
-            }
-        )
-        finish()
+        waitForAnswer()
     }
 }
 
@@ -156,7 +148,7 @@ private fun ProfileSwitchRequestScreen(
 
     val timeshiftText = "${if (timeshift > 0) "+" else ""}${stringResource(R.string.action_duration_hours_format, timeshift)}"
     val durationText = if (duration == 0) "\u221E" else formatDurationMinutes(duration)
-    val detailLine = "$timeshiftText / $durationText"
+    val detailLine = stringResource(InterfacesR.string.values_with_slash, timeshiftText, durationText)
 
     Column(
         modifier = Modifier
@@ -186,13 +178,13 @@ private fun ProfileSwitchRequestScreen(
             Icon(
                 painter = painterResource(R.drawable.ic_confirm),
                 contentDescription = stringResource(R.string.confirm),
-                tint = ConfirmGreen,
+                tint = confirmTint(confirmationSent),
                 modifier = Modifier.fillMaxSize()
             )
         }
         Spacer(Modifier.height(4.dp))
         Text(
-            text = "$percentage%",
+            text = stringResource(R.string.loop_status_profile_percentage_value, percentage),
             color = Color.White,
             fontSize = 20.sp,
             fontWeight = FontWeight.Bold

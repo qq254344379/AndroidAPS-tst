@@ -1,24 +1,34 @@
 package app.aaps.ios.shell.di
 
 import app.aaps.core.interfaces.configuration.Config
+import app.aaps.core.interfaces.di.ApplicationScope
 import app.aaps.core.interfaces.logging.AAPSLogger
+import app.aaps.core.interfaces.logging.L
 import app.aaps.core.interfaces.notifications.AlarmSoundPlayer
 import app.aaps.core.interfaces.notifications.SystemNotificationPlatform
 import app.aaps.core.interfaces.sharedPreferences.KeyValueStore
 import app.aaps.core.interfaces.utils.DateUtil
+import app.aaps.core.interfaces.utils.fabric.FabricPrivacy
+import app.aaps.core.keys.BooleanKey
+import app.aaps.core.keys.interfaces.Preferences
+import app.aaps.implementation.lifecycle.IosCalculationWakeLock
 import app.aaps.implementation.logging.AAPSLoggerIos
 import app.aaps.implementation.notifications.IosSystemNotificationPlatform
 import app.aaps.ios.shell.config.IosClientConfig
-import app.aaps.ios.shell.platform.IosHistoryScope
-import app.aaps.ios.shell.prefs.IosSp
-import app.aaps.ui.compose.history.HistoryScope
+import app.aaps.ios.shell.prefs.IosStorage
 import app.aaps.shared.impl.utils.DateUtilImpl
 import app.aaps.shared.impl.utils.IosDateFormatPlatform
+import app.aaps.workflow.CalculationExecutor
+import app.aaps.workflow.LazyCalculationExecutor
+import app.aaps.workflow.PostCalculationRunner
+import app.aaps.workflow.PrepareGraphDataRunner
 import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.BindingContainer
 import dev.zacsweers.metro.ContributesTo
 import dev.zacsweers.metro.Provides
 import dev.zacsweers.metro.SingleIn
+import kotlin.time.Clock
+import kotlinx.coroutines.CoroutineScope
 
 /**
  * The bindings every iOS graph needs, in one place.
@@ -41,19 +51,47 @@ object IosPlatformBindings {
     /** The real iOS logger: NSLog for the console, a rotating file for afterwards. */
     @Provides
     @SingleIn(AppScope::class)
-    fun logger(): AAPSLogger = AAPSLoggerIos()
+    // `L` is deferred: it reads Preferences, which needs a logger, and the lambda is only invoked
+    // when a line is actually written - long after both exist. Without it the logger fell back to
+    // the compile-time tag defaults and the log-settings sheet did nothing.
+    fun logger(logConfig: () -> L): AAPSLogger = AAPSLoggerIos(logConfig = logConfig)
 
-    /** NSUserDefaults, the store the preference layer sits on. */
+    /**
+     * The encrypted settings store the preference layer sits on. One for the whole process, shared by
+     * every graph: DataStore allows only one per file. The app opens it before it builds a graph.
+     */
     @Provides
     @SingleIn(AppScope::class)
-    fun keyValueStore(): KeyValueStore = IosSp()
+    fun keyValueStore(): KeyValueStore = IosStorage.open()
+
+    /** The wall clock, for timers that wait for a time of day (`delayUntil`). */
+    @Provides
+    fun clock(): Clock = Clock.System
+
+    /**
+     * The calculation executor, deferred so the graph accepts the runner cycle - see
+     * [LazyCalculationExecutor].
+     *
+     * With background time from iOS ([IosCalculationWakeLock]): the loop runs at the end of a
+     * calculation, and on a locked phone iOS froze the run about 10 seconds after the reading that
+     * started it.
+     */
+    @Provides
+    @SingleIn(AppScope::class)
+    fun calculationExecutor(
+        @ApplicationScope scope: CoroutineScope,
+        aapsLogger: AAPSLogger,
+        fabricPrivacy: FabricPrivacy,
+        prepare: () -> PrepareGraphDataRunner,
+        post: () -> PostCalculationRunner
+    ): CalculationExecutor = LazyCalculationExecutor(scope, aapsLogger, fabricPrivacy, { prepare() }, { post() }, IosCalculationWakeLock())
 
     /** Dates through the iOS formatter, so this is the production class rather than a stand-in. */
     @Provides
     @SingleIn(AppScope::class)
     fun dateUtil(): DateUtil = DateUtilImpl(IosDateFormatPlatform())
 
-    /** What kind of build this is. An iOS build is a follower client, not a loop. */
+    /** What kind of build this is - the full app or a client - read from the bundle identifier. */
     @Provides
     @SingleIn(AppScope::class)
     fun config(): Config = IosClientConfig()
@@ -62,19 +100,7 @@ object IosPlatformBindings {
     /** Notifications through UNUserNotificationCenter, with the shared registry above it. */
     @Provides
     @SingleIn(AppScope::class)
-    fun systemNotificationPlatform(logger: AAPSLogger, alarmSoundPlayer: AlarmSoundPlayer): SystemNotificationPlatform =
-        IosSystemNotificationPlatform(logger, alarmSoundPlayer)
-
-    /**
-     * One history browsing window, app-scoped so every injection point sees the same one.
-     *
-     * Unscoped would hand out a fresh window per injection point, which quietly undoes the isolation
-     * the extension exists for: two windows calculating over different ranges, with the screen
-     * reading one and writing the other.
-     */
-    @Provides
-    @SingleIn(AppScope::class)
-    fun historyScope(windowFactory: IosHistoryWindowGraph.Factory): HistoryScope =
-        IosHistoryScope(windowFactory.create())
+    fun systemNotificationPlatform(logger: AAPSLogger, alarmSoundPlayer: AlarmSoundPlayer, preferences: Preferences): SystemNotificationPlatform =
+        IosSystemNotificationPlatform(logger, alarmSoundPlayer) { preferences.get(BooleanKey.AlertOverrideDoNotDisturb) }
 
 }

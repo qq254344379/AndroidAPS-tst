@@ -10,12 +10,13 @@ import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import app.aaps.core.data.model.TE
 import app.aaps.core.data.model.UE
+import app.aaps.core.data.time.SystemTimeZone
 import app.aaps.core.data.time.T
 import app.aaps.core.data.ue.Action
 import app.aaps.core.data.ue.Sources
+import app.aaps.core.interfaces.InterfacesStrings
 import app.aaps.core.interfaces.configuration.Config
 import app.aaps.core.interfaces.db.PersistenceLayer
-import app.aaps.core.interfaces.di.ApplicationScope
 import app.aaps.core.interfaces.logging.AAPSLogger
 import app.aaps.core.interfaces.logging.LTag
 import app.aaps.core.interfaces.maintenance.ExportConfig
@@ -37,7 +38,7 @@ import app.aaps.core.interfaces.rx.events.EventDiaconnG8PumpLogReset
 import app.aaps.core.interfaces.rx.events.EventShowSnackbar
 import app.aaps.core.interfaces.rx.weardata.CwfData
 import app.aaps.core.interfaces.rx.weardata.CwfMetadataKey
-import app.aaps.core.interfaces.sharedPreferences.SP
+import app.aaps.core.interfaces.sharedPreferences.KeyValueStore
 import app.aaps.core.interfaces.storage.Storage
 import app.aaps.core.interfaces.ui.UiInteraction
 import app.aaps.core.interfaces.userEntry.UserEntryPresentationHelper
@@ -61,14 +62,18 @@ import app.aaps.implementation.maintenance.data.PrefIOError
 import app.aaps.implementation.maintenance.data.PrefsFormat
 import app.aaps.implementation.maintenance.data.PrefsStatusImpl
 import app.aaps.implementation.maintenance.formats.EncryptedPrefsFormat
+import app.aaps.implementation.maintenance.formats.ExportMetadata
 import app.aaps.shared.impl.weardata.ZipWatchfaceFormat
+import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.Assisted
 import dev.zacsweers.metro.AssistedFactory
 import dev.zacsweers.metro.AssistedInject
+import dev.zacsweers.metro.ContributesBinding
 import dev.zacsweers.metro.Inject
-import kotlinx.coroutines.CoroutineScope
+import dev.zacsweers.metro.SingleIn
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
@@ -77,9 +82,6 @@ import java.io.FileNotFoundException
 import java.io.IOException
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
-import dev.zacsweers.metro.AppScope
-import dev.zacsweers.metro.ContributesBinding
-import dev.zacsweers.metro.SingleIn
 
 /**
  * Created by mike on 03.07.2016.
@@ -90,10 +92,11 @@ private fun filenameTimestamp(): String =
 
 @ContributesBinding(AppScope::class)
 @SingleIn(AppScope::class)
-class ImportExportPrefsImpl @Inject constructor(
+@Inject
+class ImportExportPrefsImpl(
     private var aapsLogger: AAPSLogger,
     private val rh: ResourceHelper,
-    private val sp: SP,
+    private val sp: KeyValueStore,
     private val preferences: Preferences,
     private val config: Config,
     private val persistenceLayer: PersistenceLayer,
@@ -106,14 +109,18 @@ class ImportExportPrefsImpl @Inject constructor(
     private val context: Context,
     private val dataInbox: DataInbox,
     private val activePlugin: ActivePlugin,
-    @ApplicationScope private val appScope: CoroutineScope,
     private val cloudStorageManager: CloudStorageManager,
     private val userEntryPresentationHelper: UserEntryPresentationHelper,
     private val storage: Storage,
-    private val cryptoUtil: CryptoUtil
+    private val cryptoUtil: CryptoUtil,
+    private val applier: PreferenceImportApplier
 ) : ImportExportPrefs {
 
-    private var pendingExportFile: DocumentFile? = null
+    /**
+     * The name of the local file that the export confirmation shows. [executeExport] creates the file
+     * with this name, after the user confirms. A cancelled export then leaves no empty file (#5802).
+     */
+    private var pendingExportName: String? = null
 
     // Compose export support — discrete steps
 
@@ -206,11 +213,13 @@ class ImportExportPrefsImpl @Inject constructor(
             else                         -> ExportDestination.LOCAL
         }
 
-        // For LOCAL / BOTH we need a local file
+        // For LOCAL / BOTH only the name now. A folder that cannot be opened is an error before the
+        // dialogs, as it was when the file was created here.
+        pendingExportName = null
         if (destination != ExportDestination.CLOUD) {
             prefFileList.ensureExportDirExists()
-            val newFile = prefFileList.newPreferenceFile() ?: return null
-            pendingExportFile = newFile
+            prefFileList.ensurePreferenceDirExists() ?: return null
+            pendingExportName = prefFileList.newPreferenceFileName()
         }
 
         val (password, isExpired, isAboutToExpire) = exportPasswordDataStore.getPasswordFromDataStore()
@@ -221,8 +230,8 @@ class ImportExportPrefsImpl @Inject constructor(
 
         val displayFileName = when (destination) {
             ExportDestination.CLOUD -> config.cloudDisplayName ?: "Cloud"
-            ExportDestination.BOTH  -> (pendingExportFile?.name ?: "unknown") + " + " + (config.cloudDisplayName ?: "Cloud")
-            ExportDestination.LOCAL -> pendingExportFile?.name ?: "unknown"
+            ExportDestination.BOTH  -> (pendingExportName ?: "unknown") + " + " + (config.cloudDisplayName ?: "Cloud")
+            ExportDestination.LOCAL -> pendingExportName ?: "unknown"
         }
 
         return ExportPreparation(
@@ -249,10 +258,11 @@ class ImportExportPrefsImpl @Inject constructor(
 
         // Local export
         if (destination == ExportDestination.LOCAL || destination == ExportDestination.BOTH) {
-            val file = pendingExportFile
-            if (file != null) {
-                pendingExportFile = null
-                localSuccess = savePreferences(file, password)
+            val name = pendingExportName
+            if (name != null) {
+                pendingExportName = null
+                val file = prefFileList.newPreferenceFile(name)
+                localSuccess = file != null && savePreferences(file, password)
                 val resultMessage = if (localSuccess) rh.gs(R.string.exported) else rh.gs(R.string.exported_failed)
                 persistenceLayer.insertPumpTherapyEventIfNewByTimestamp(
                     therapyEvent = TE.asSettingsExport(error = resultMessage),
@@ -343,19 +353,21 @@ class ImportExportPrefsImpl @Inject constructor(
     override fun cacheExportPassword(password: String): String =
         exportPasswordDataStore.putPasswordToDataStore(password)
 
-    private fun prepareMetadata(context: Context): Map<PrefsMetadataKey, PrefMetadata> {
-
-        val metadata: MutableMap<PrefsMetadataKey, PrefMetadata> = mutableMapOf()
-
-        metadata[PrefsMetadataKeyImpl.DEVICE_NAME] = PrefMetadata(detectUserName(context), PrefsStatusImpl.OK)
-        metadata[PrefsMetadataKeyImpl.CREATED_AT] = PrefMetadata(dateUtil.toISOString(dateUtil.now()), PrefsStatusImpl.OK)
-        metadata[PrefsMetadataKeyImpl.AAPS_VERSION] = PrefMetadata(config.VERSION_NAME, PrefsStatusImpl.OK)
-        metadata[PrefsMetadataKeyImpl.AAPS_FLAVOUR] = PrefMetadata(config.FLAVOR, PrefsStatusImpl.OK)
-        metadata[PrefsMetadataKeyImpl.DEVICE_MODEL] = PrefMetadata(config.currentDeviceModelString, PrefsStatusImpl.OK)
-        metadata[PrefsMetadataKeyImpl.ENCRYPTION] = PrefMetadata("Enabled", PrefsStatusImpl.OK)
-
-        return metadata
-    }
+    /**
+     * The platform finds the values; [ExportMetadata] decides what an export is stamped with.
+     *
+     * This used to build the map itself, and iOS built an identical one of its own - two lists of the
+     * same six keys, free to drift, in a stamp the import screen reads to decide whether a backup may
+     * be restored at all. Only the device name is really Android's here, and it stays that way.
+     */
+    private fun prepareMetadata(context: Context): Map<PrefsMetadataKey, PrefMetadata> =
+        ExportMetadata.forExport(
+            deviceName = detectUserName(context),
+            createdAt = dateUtil.toISOString(dateUtil.now()),
+            version = config.VERSION_NAME,
+            flavour = config.FLAVOR,
+            deviceModel = config.currentDeviceModelString
+        )
 
     @Suppress("SpellCheckingInspection")
     private fun detectUserName(context: Context): String {
@@ -365,13 +377,11 @@ class ImportExportPrefsImpl @Inject constructor(
         val n5 = Settings.Secure.getString(context.contentResolver, "lock_screen_owner_info")
         val n6 = Settings.Global.getString(context.contentResolver, "device_name")
 
-        // name provided (hopefully) by user
-        val patientName = preferences.get(StringKey.GeneralPatientName)
-        val defaultPatientName = rh.gs(app.aaps.core.ui.R.string.patient_name_default)
+        val defaultInstanceName = rh.gs(app.aaps.core.ui.R.string.patient_name_default)
 
         // name we detect from OS
-        val systemName = n1 ?: n4 ?: n5 ?: n6 ?: defaultPatientName
-        return if (patientName.isNotEmpty() && patientName != defaultPatientName) patientName else systemName
+        val systemName = n1 ?: n4 ?: n5 ?: n6 ?: defaultInstanceName
+        return ExportMetadata.deviceName(preferences.get(StringKey.GeneralInstanceName), defaultInstanceName, systemName)
     }
 
     /**
@@ -385,8 +395,10 @@ class ImportExportPrefsImpl @Inject constructor(
             for ((key, value) in sp.getAll()) {
                 if (preferences.isExportableKey(key))
                     entries[key] = value.toString()
+                // The name only: a key is kept out of the export because it is a secret (a password, a token, a
+                // device's private key), and its value in the log would be sent with every log the user shares
                 else
-                    aapsLogger.warn(LTag.CORE, "Not exportable key: $key $value")
+                    aapsLogger.warn(LTag.CORE, "Not exportable key: $key")
             }
             val prefs = Prefs(entries, prepareMetadata(context))
             encryptedPrefsFormat.savePreferences(newFile, prefs, password)
@@ -400,108 +412,56 @@ class ImportExportPrefsImpl @Inject constructor(
             aapsLogger.error(LTag.CORE, "File system exception: Pref File not found, export canceled", e)
         } catch (e: PrefIOError) {
             aapsLogger.error(LTag.CORE, "File system exception: PrefIOError, export canceled", e)
+        } catch (e: Exception) {
+            // Anything else, and the encryption is what makes this necessary: it throws where it used
+            // to return null, and a `GeneralSecurityException` matches none of the four above. It
+            // would leave this method through the export coroutine instead of coming back as a
+            // failed export, so the user would be told nothing while the backup did not happen.
+            aapsLogger.error(LTag.CORE, "Unhandled exception, export canceled", e)
         }
         aapsLogger.debug(LTag.CORE, "savePreferences: $resultOk")
         return resultOk
     }
 
-    override fun exportSharedPreferencesNonInteractive(password: String): Boolean {
-        // Check export destination preferences (same logic as manual export)
+    /**
+     * The same places as [executeExport], and it waits for each of them.
+     *
+     * The cloud upload used to be started in the background and not awaited (#5796). The export
+     * reported success before the upload ran, so a cloud only user saw "Settings exported" also
+     * when no backup was made. The upload was a second copy of [performCloudExport], and now it is
+     * that function.
+     */
+    override suspend fun exportSharedPreferencesNonInteractive(password: String): ExportResult {
         val localEnabled = preferences.get(BooleanNonKey.ExportSettingsLocalEnabled)
-        val cloudEnabled = preferences.get(BooleanNonKey.ExportSettingsCloudEnabled)
-        val isCloudActive = cloudStorageManager.isCloudStorageActive()
-
-        val exportToCloud = cloudEnabled && isCloudActive
-
+        val exportToCloud = preferences.get(BooleanNonKey.ExportSettingsCloudEnabled) && cloudStorageManager.isCloudStorageActive()
         aapsLogger.info(LTag.CORE, "${CloudConstants.LOG_PREFIX} NONINTERACTIVE_EXPORT exportToLocal=$localEnabled, exportToCloud=$exportToCloud")
 
-        // Export to local if enabled
-        var localResult = true
-        if (localEnabled) {
-            prefFileList.ensureExportDirExists()
-            val newFile = prefFileList.newPreferenceFile()
-            if (newFile != null) {
-                localResult = savePreferences(newFile, password)
-                aapsLogger.info(LTag.CORE, "${CloudConstants.LOG_PREFIX} NONINTERACTIVE_EXPORT_LOCAL result=$localResult")
-            } else {
-                aapsLogger.error(LTag.CORE, "${CloudConstants.LOG_PREFIX} NONINTERACTIVE_EXPORT_LOCAL_NO_FILE")
-                localResult = false
-            }
+        val localSuccess = if (localEnabled) withContext(Dispatchers.IO) { exportToNewLocalFile(password) } else null
+        val cloudSuccess = if (exportToCloud) uploadUnattended(password) else null
+        aapsLogger.info(LTag.CORE, "${CloudConstants.LOG_PREFIX} NONINTERACTIVE_EXPORT local=$localSuccess, cloud=$cloudSuccess")
+        return ExportResult(localSuccess = localSuccess, cloudSuccess = cloudSuccess)
+    }
+
+    private fun exportToNewLocalFile(password: String): Boolean {
+        prefFileList.ensureExportDirExists()
+        val newFile = prefFileList.newPreferenceFile(prefFileList.newPreferenceFileName())
+        if (newFile == null) {
+            aapsLogger.error(LTag.CORE, "${CloudConstants.LOG_PREFIX} NONINTERACTIVE_EXPORT_LOCAL_NO_FILE")
+            return false
         }
+        return savePreferences(newFile, password)
+    }
 
-        // Export to cloud if enabled
-        if (exportToCloud) {
-            appScope.launch(Dispatchers.IO) {
-                try {
-                    val provider = cloudStorageManager.getActiveProvider()
-                    if (provider == null) {
-                        aapsLogger.error(LTag.CORE, "${CloudConstants.LOG_PREFIX} NONINTERACTIVE_EXPORT_NO_PROVIDER")
-                        return@launch
-                    }
-
-                    if (!provider.testConnection()) {
-                        aapsLogger.error(LTag.CORE, "${CloudConstants.LOG_PREFIX} NONINTERACTIVE_EXPORT_CONN_FAIL")
-                        return@launch
-                    }
-
-                    val tempDir = prefFileList.ensureTempDirExists()
-                    if (tempDir == null) {
-                        aapsLogger.error(LTag.CORE, "${CloudConstants.LOG_PREFIX} NONINTERACTIVE_EXPORT_NO_TEMP_DIR")
-                        return@launch
-                    }
-
-                    val timeLocal = filenameTimestamp()
-                    val fileName = "${timeLocal}_${config.FLAVOR}.json"
-                    val tempDoc = tempDir.createFile("application/json", fileName)
-                    if (tempDoc == null) {
-                        aapsLogger.error(LTag.CORE, "${CloudConstants.LOG_PREFIX} NONINTERACTIVE_EXPORT_CREATE_TEMP_FAIL")
-                        return@launch
-                    }
-
-                    val saved = savePreferences(tempDoc, password)
-                    if (!saved) {
-                        aapsLogger.error(LTag.CORE, "${CloudConstants.LOG_PREFIX} NONINTERACTIVE_EXPORT_SAVE_TEMP_FAIL")
-                        tempDoc.delete()
-                        return@launch
-                    }
-
-                    val fileContent = tempDoc.uri.let { uri ->
-                        context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                    }
-
-                    tempDoc.delete()
-
-                    if (fileContent != null) {
-                        // Use uploadFileToPath for consistent folder structure
-                        var uploadedFileId = provider.uploadFileToPath(
-                            fileName, fileContent, "application/json", CloudConstants.CLOUD_PATH_SETTINGS
-                        )
-                        if (uploadedFileId == null) {
-                            uploadedFileId = provider.uploadFile(fileName, fileContent, "application/json")
-                        }
-
-                        if (uploadedFileId != null) {
-                            aapsLogger.info(LTag.CORE, "${CloudConstants.LOG_PREFIX} NONINTERACTIVE_EXPORT_CLOUD_OK fileName=$fileName fileId=$uploadedFileId")
-                        } else {
-                            aapsLogger.error(LTag.CORE, "${CloudConstants.LOG_PREFIX} NONINTERACTIVE_EXPORT_CLOUD_FAIL")
-                        }
-                    } else {
-                        aapsLogger.error(LTag.CORE, "${CloudConstants.LOG_PREFIX} NONINTERACTIVE_EXPORT_READ_FILE_FAIL")
-                    }
-                } catch (e: Exception) {
-                    aapsLogger.error(LTag.CORE, "${CloudConstants.LOG_PREFIX} NONINTERACTIVE_EXPORT_EXCEPTION", e)
-                }
-            }
+    /**
+     * The timeout is outside the switch to [Dispatchers.IO], so it runs on the caller's clock. An
+     * upload that is cancelled at the limit is a failed upload.
+     */
+    private suspend fun uploadUnattended(password: String): Boolean {
+        val uploaded = withTimeoutOrNull(CloudConstants.UNATTENDED_UPLOAD_LIMIT) {
+            withContext(Dispatchers.IO) { performCloudExport(password) }
         }
-
-        // Return true if at least one export method succeeded or was started
-        return if (localEnabled && exportToCloud) {
-            localResult // Cloud is async, return local result
-        } else if (exportToCloud) {
-            true // Cloud export started (async)
-        } else {
-            localResult // Only local export
-        }
+        if (uploaded == null) aapsLogger.error(LTag.CORE, "${CloudConstants.LOG_PREFIX} NONINTERACTIVE_EXPORT_CLOUD_TIMEOUT")
+        return uploaded == true
     }
 
     override fun exportCustomWatchface(customWatchface: CwfData, withDate: Boolean) {
@@ -523,12 +483,12 @@ class ImportExportPrefsImpl @Inject constructor(
     // Compose import support — discrete steps, no UI
 
     override suspend fun getLocalImportFiles(): List<PrefsFile> =
-        kotlinx.coroutines.withContext(Dispatchers.IO) {
+        withContext(Dispatchers.IO) {
             prefFileList.listPreferenceFiles()
         }
 
     override suspend fun getCloudImportFiles(pageToken: String?): Pair<List<PrefsFile>, String?> =
-        kotlinx.coroutines.withContext(Dispatchers.IO) {
+        withContext(Dispatchers.IO) {
             val provider = cloudStorageManager.getActiveProvider()
                 ?: return@withContext Pair(emptyList(), null)
 
@@ -576,7 +536,7 @@ class ImportExportPrefsImpl @Inject constructor(
         }
 
     override suspend fun getCloudImportFileCount(): Int =
-        kotlinx.coroutines.withContext(Dispatchers.IO) {
+        withContext(Dispatchers.IO) {
             val provider = cloudStorageManager.getActiveProvider() ?: return@withContext 0
             provider.countSettingsFiles()
         }
@@ -608,20 +568,25 @@ class ImportExportPrefsImpl @Inject constructor(
         }
     }
 
-    override fun executeImport(prefs: Prefs) {
+    override suspend fun executeImport(prefs: Prefs, keepPumpSettings: Boolean): ImportExportPrefs.ImportOutcome {
         activePlugin.beforeImport()
-        sp.clear()
-        for ((key, value) in prefs.values) {
-            if (value == "true" || value == "false") {
-                sp.putBoolean(key, value.toBoolean())
-            } else {
-                sp.putString(key, value)
-            }
-        }
+        val outcome = applier.apply(prefs, keepPumpSettings)
         activePlugin.afterImport()
+        aapsLogger.info(
+            LTag.CORE,
+            "Import applied: ${outcome.changed} changed, ${outcome.unchanged} already matched, " +
+                "${outcome.pumpSkipped} pump settings kept (${outcome.pumpWouldChange} would have changed), " +
+                "${outcome.syncedSkipped} synced keys left to the master, ${outcome.notExportable} refused as device state, " +
+                "${outcome.unresolved.size} unknown names left alone, ${outcome.unreadable.size} unreadable values skipped"
+        )
+        if (outcome.unresolved.isNotEmpty()) aapsLogger.debug(LTag.CORE, "Import: names this build does not know: ${outcome.unresolved}")
+        return outcome
     }
 
-    override fun prepareImportRestart() {
+    override fun previewImport(prefs: Prefs, keepPumpSettings: Boolean): ImportExportPrefs.ImportOutcome =
+        applier.preview(prefs, keepPumpSettings)
+
+    override fun prepareImportedSettings() {
         rxBus.send(EventDiaconnG8PumpLogReset())
         preferences.put(BooleanNonKey.GeneralSetupWizardProcessed, true)
     }
@@ -639,7 +604,7 @@ class ImportExportPrefsImpl @Inject constructor(
     override suspend fun executeCsvExport(): ExportResult {
         aapsLogger.info(LTag.CORE, "${CloudConstants.LOG_PREFIX} CSV_EXPORT executeCsvExport started")
 
-        val entries = persistenceLayer.getUserEntryFilteredDataFromTime(MidnightTime.calc() - T.days(90).msecs())
+        val entries = persistenceLayer.getUserEntryFilteredDataFromTime(MidnightTime.last(SystemTimeZone.current()) - T.days(90).msecs())
         aapsLogger.info(LTag.CORE, "${CloudConstants.LOG_PREFIX} CSV_EXPORT entries count=${entries.size}")
 
         val csvLocal = preferences.get(BooleanNonKey.ExportCsvLocalEnabled)
@@ -700,7 +665,8 @@ class ImportExportPrefsImpl @Inject constructor(
     }
 
 
-    class CsvExportWorker @AssistedInject constructor(
+    @AssistedInject
+    class CsvExportWorker(
         @Assisted private val context: Context,
         @Assisted params: WorkerParameters,
         aapsLogger: AAPSLogger,
@@ -725,7 +691,7 @@ class ImportExportPrefsImpl @Inject constructor(
         override suspend fun doWorkAndLog(): Result {
             aapsLogger.info(LTag.CORE, "${CloudConstants.LOG_PREFIX} CSV_EXPORT doWorkAndLog started")
 
-            val entries = persistenceLayer.getUserEntryFilteredDataFromTime(MidnightTime.calc() - T.days(90).msecs())
+            val entries = persistenceLayer.getUserEntryFilteredDataFromTime(MidnightTime.last(SystemTimeZone.current()) - T.days(90).msecs())
 
             aapsLogger.info(LTag.CORE, "${CloudConstants.LOG_PREFIX} CSV_EXPORT entries count=${entries.size}")
 
@@ -764,7 +730,7 @@ class ImportExportPrefsImpl @Inject constructor(
                 saveCsv(newFile, userEntries)
                 rxBus.send(EventShowSnackbar(rh.gs(R.string.ue_exported), EventShowSnackbar.Type.Success))
             } catch (e: FileNotFoundException) {
-                rxBus.send(EventShowSnackbar(rh.gs(R.string.filenotfound) + " " + newFile, EventShowSnackbar.Type.Error))
+                rxBus.send(EventShowSnackbar(rh.gs(InterfacesStrings.confirmation_line, rh.gs(R.string.filenotfound), newFile), EventShowSnackbar.Type.Error))
                 aapsLogger.error(LTag.CORE, "Unhandled exception", e)
                 ret = Result.failure(workDataOf("Error" to "Error FileNotFoundException"))
             } catch (e: IOException) {
@@ -847,7 +813,8 @@ class ImportExportPrefsImpl @Inject constructor(
     }
 
 
-    class ApsResultExportWorker @AssistedInject constructor(
+    @AssistedInject
+    class ApsResultExportWorker(
         @Assisted context: Context,
         @Assisted params: WorkerParameters,
         aapsLogger: AAPSLogger,

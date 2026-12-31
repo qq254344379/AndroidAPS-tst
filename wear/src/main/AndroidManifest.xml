@@ -6,16 +6,23 @@
 
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <!-- Direct-to-watch: the sensor link in the background, and the prompt for unrestricted battery use.
+         The Bluetooth permissions come with the :plugins:source:dexcomg7:driver manifest. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- Direct-to-watch: the watch sleeps between two readings and wakes a few seconds before the
+         sensor does. That needs an alarm at an exact time. The "time to eat" timer and the phone's
+         alarm on the watch set exact alarms too. An app that targets Android 12 needs this
+         permission for them. The user can take it away, so ask canScheduleExactAlarms() before
+         each exact alarm: without the permission the call throws.
+         When the app targets Android 13 or newer: give this one maxSdkVersion 32 and add
+         USE_EXACT_ALARM, which is only honoured from that target on. -->
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
     <uses-permission android:name="android.permission.VIBRATE" />
     <uses-permission android:name="android.permission.BODY_SENSORS" />
     <uses-permission android:name="android.permission.ACTIVITY_RECOGNITION" />
     <uses-permission android:name="com.google.android.wearable.permission.RECEIVE_COMPLICATION_DATA" />
-    <!-- Samsung-only, protectionLevel="normal" so it is granted automatically at install and is a
-         no-op on non-Samsung watches (the permission simply doesn't exist there). Lets us send
-         ACTION_EDIT_WATCH_FACE to Samsung SysUI's exported WatchFaceEditorBroadcastReceiver, which
-         is the only known way for an app to get the system to activate a watchface. -->
-    <uses-permission android:name="com.samsung.android.wearable.sysui.permission.EDIT_WATCH_FACE" />
     <!-- Watch Face Push (Wear OS 6+): PUSH_WATCH_FACES gates binding to the system push service;
          SET_PUSHED_WATCH_FACE_AS_ACTIVE allows re-activating the pushed AAPS watchface after the
          one-shot activation on first install was used -->
@@ -23,11 +30,24 @@
     <uses-permission android:name="com.google.wear.permission.SET_PUSHED_WATCH_FACE_AS_ACTIVE" />
 
     <!-- androidx.wear.watchfacepush requires minSdk 36; all usages are runtime-guarded by SDK checks -->
-    <uses-sdk tools:overrideLibrary="androidx.wear.tiles,androidx.wear.watchfacepush" />
+    <!-- The sensor driver modules need Android 12. Direct-to-watch checks the version and is not offered below it. -->
+    <uses-sdk tools:overrideLibrary="androidx.wear.tiles,androidx.wear.watchfacepush,app.aaps.plugins.dexcomg7.driver,jamorham.libkeks" />
 
-    <!-- Package visibility for the pushed watchface, so the install state can be verified -->
+    <!-- Package visibility for the pushed watchfaces, so the install state can be verified. Both
+         faces, whichever one the slot holds: without its entry here getPackageInfo throws for an
+         installed face, the menu believes it missing, and "Install watchface" never goes away. -->
     <queries>
-        <package android:name="${applicationId}.watchfacepush.aapsv4" />
+        <package android:name="${applicationId}.watchfacepush.wfs" />
+        <package android:name="${applicationId}.watchfacepush.cwf" />
+        <package android:name="${applicationId}.watchfacepush.overview" />
+        <!-- So WatchDirect can see whether the watch has a battery setting before it asks for it. -->
+        <intent>
+            <action android:name="android.settings.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+            <data android:scheme="package" />
+        </intent>
+        <intent>
+            <action android:name="android.settings.IGNORE_BATTERY_OPTIMIZATION_SETTINGS" />
+        </intent>
     </queries>
 
     <application
@@ -220,9 +240,143 @@
                 android:value="300" />
             <meta-data
                 android:name="android.support.wearable.complications.SAFE_WATCH_FACES"
-                android:value="${applicationId}.watchfacepush.aapsv4" />
+                android:value="${applicationId}.watchfacepush.wfs,${applicationId}.watchfacepush.cwf,${applicationId}.watchfacepush.overview" />
         </service>
 
+        <!-- Same reading as SgvComplication, but a tap opens the menu. Used only by the ambient
+             layer of the pushed Watch Face Format face, whose slots are invisible while the watch
+             is awake yet still answer taps - see CwfAmbientBgComplication.
+
+             The ambient sources below are HIDDEN, like the picture sources further down: the face
+             names them as default providers, so the chooser is the wrong place for them, and
+             "ambient" entries there only look like a mistake. HIDDEN stops new choices only; a
+             face that names a hidden source still binds it. -->
+        <service
+            android:name=".complications.CwfAmbientBgComplication"
+            android:exported="true"
+            android:icon="@drawable/ic_sgv"
+            android:label="@string/complication_cwf_ambient_bg"
+            android:permission="com.google.android.wearable.permission.BIND_COMPLICATION_PROVIDER">
+            <intent-filter>
+                <action android:name="android.support.wearable.complications.ACTION_COMPLICATION_UPDATE_REQUEST" />
+            </intent-filter>
+
+            <meta-data
+                android:name="android.support.wearable.complications.SUPPORTED_TYPES"
+                android:value="SHORT_TEXT" />
+            <meta-data
+                android:name="android.support.wearable.complications.UPDATE_PERIOD_SECONDS"
+                android:value="300" />
+            <meta-data
+                android:name="android.support.wearable.complications.SAFE_WATCH_FACES"
+                android:value="${applicationId}.watchfacepush.wfs,${applicationId}.watchfacepush.cwf,${applicationId}.watchfacepush.overview" />
+            <meta-data
+                android:name="android.support.wearable.complications.HIDDEN"
+                android:value="true" />
+        </service>
+
+        <service
+            android:name=".complications.CwfAmbientStatusComplication"
+            android:exported="true"
+            android:icon="@drawable/ic_ins"
+            android:label="@string/complication_cwf_ambient_status"
+            android:permission="com.google.android.wearable.permission.BIND_COMPLICATION_PROVIDER">
+            <intent-filter>
+                <action android:name="android.support.wearable.complications.ACTION_COMPLICATION_UPDATE_REQUEST" />
+            </intent-filter>
+
+            <meta-data
+                android:name="android.support.wearable.complications.SUPPORTED_TYPES"
+                android:value="SHORT_TEXT" />
+            <meta-data
+                android:name="android.support.wearable.complications.UPDATE_PERIOD_SECONDS"
+                android:value="300" />
+            <meta-data
+                android:name="android.support.wearable.complications.SAFE_WATCH_FACES"
+                android:value="${applicationId}.watchfacepush.wfs,${applicationId}.watchfacepush.cwf,${applicationId}.watchfacepush.overview" />
+            <meta-data
+                android:name="android.support.wearable.complications.HIDDEN"
+                android:value="true" />
+        </service>
+
+        <!-- Publishes the whole Custom watch face as a full-screen image, for Watch Face Format
+             faces on watches that can no longer run a code-based watch face.
+             LARGE_IMAGE is the manifest tag for ComplicationType.PHOTO_IMAGE.
+
+             All three picture sources below carry HIDDEN: they are left out of the complication
+             chooser, where three "Custom watchface" entries looked like a mistake, and where the
+             chooser is the wrong place anyway - AAPS ships the Watch Face Format face that shows the
+             picture, and its slots are not customizable. A hidden source can still be named as a
+             default provider, which is how that face binds them; a slot that already holds one keeps
+             it, as HIDDEN only stops new choices. -->
+        <service
+            android:name=".complications.CwfImageComplication"
+            android:exported="true"
+            android:icon="@drawable/watchface_custom"
+            android:label="@string/complication_cwf_image"
+            android:permission="com.google.android.wearable.permission.BIND_COMPLICATION_PROVIDER">
+            <intent-filter>
+                <action android:name="android.support.wearable.complications.ACTION_COMPLICATION_UPDATE_REQUEST" />
+            </intent-filter>
+
+            <meta-data
+                android:name="android.support.wearable.complications.SUPPORTED_TYPES"
+                android:value="LARGE_IMAGE,SMALL_IMAGE" />
+            <meta-data
+                android:name="android.support.wearable.complications.UPDATE_PERIOD_SECONDS"
+                android:value="60" />
+            <meta-data
+                android:name="android.support.wearable.complications.HIDDEN"
+                android:value="true" />
+        </service>
+        <!-- The whole Custom watch face as one picture, for the pushed WFF document. One provider
+             rather than two halves: the halves had to agree with each other from outside, and each
+             paid its own data read and its own compression. This one keeps the layers privately and
+             blends them, which a Galaxy Watch 4 measured at about 1 ms per layer. -->
+        <service
+            android:name=".complications.cwf.CwfFaceComplication"
+            android:exported="true"
+            android:icon="@drawable/watchface_custom"
+            android:label="@string/label_watchface_custom"
+            android:permission="com.google.android.wearable.permission.BIND_COMPLICATION_PROVIDER">
+            <intent-filter>
+                <action android:name="android.support.wearable.complications.ACTION_COMPLICATION_UPDATE_REQUEST" />
+            </intent-filter>
+
+            <meta-data
+                android:name="android.support.wearable.complications.SUPPORTED_TYPES"
+                android:value="LARGE_IMAGE,SMALL_IMAGE" />
+            <meta-data
+                android:name="android.support.wearable.complications.UPDATE_PERIOD_SECONDS"
+                android:value="60" />
+            <meta-data
+                android:name="android.support.wearable.complications.HIDDEN"
+                android:value="true" />
+        </service>
+        <!-- The same face without seconds, for the always-on slot of the pushed document. The
+             runtime swaps the two pictures itself when the watch dozes, which is the only way the
+             second hand goes at the moment the screen dims rather than at the next minute - see
+             CwfMinuteFrame. Only meaningful beside its twin. -->
+        <service
+            android:name=".complications.cwf.CwfAmbientFaceComplication"
+            android:exported="true"
+            android:icon="@drawable/watchface_custom"
+            android:label="@string/label_watchface_custom_ambient"
+            android:permission="com.google.android.wearable.permission.BIND_COMPLICATION_PROVIDER">
+            <intent-filter>
+                <action android:name="android.support.wearable.complications.ACTION_COMPLICATION_UPDATE_REQUEST" />
+            </intent-filter>
+
+            <meta-data
+                android:name="android.support.wearable.complications.SUPPORTED_TYPES"
+                android:value="LARGE_IMAGE,SMALL_IMAGE" />
+            <meta-data
+                android:name="android.support.wearable.complications.UPDATE_PERIOD_SECONDS"
+                android:value="60" />
+            <meta-data
+                android:name="android.support.wearable.complications.HIDDEN"
+                android:value="true" />
+        </service>
         <service
             android:name=".complications.BgGraphComplication"
             android:exported="true"
@@ -241,7 +395,140 @@
                 android:value="300" />
             <meta-data
                 android:name="android.support.wearable.complications.SAFE_WATCH_FACES"
-                android:value="${applicationId}.watchfacepush.aapsv4" />
+                android:value="${applicationId}.watchfacepush.wfs,${applicationId}.watchfacepush.cwf,${applicationId}.watchfacepush.overview" />
+        </service>
+
+        <!-- Insulin now, as the overview's chip: the overview face's line under IOB and COB. A picture
+             in the size of that face's slot, so it is HIDDEN: only that face names it. -->
+        <service
+            android:name=".complications.InsulinNowComplication"
+            android:exported="true"
+            android:icon="@drawable/ic_iob_up"
+            android:label="@string/complication_insulin_now"
+            android:permission="com.google.android.wearable.permission.BIND_COMPLICATION_PROVIDER">
+            <intent-filter>
+                <action android:name="android.support.wearable.complications.ACTION_COMPLICATION_UPDATE_REQUEST" />
+            </intent-filter>
+
+            <meta-data
+                android:name="android.support.wearable.complications.SUPPORTED_TYPES"
+                android:value="SMALL_IMAGE" />
+            <meta-data
+                android:name="android.support.wearable.complications.UPDATE_PERIOD_SECONDS"
+                android:value="60" />
+            <meta-data
+                android:name="android.support.wearable.complications.SAFE_WATCH_FACES"
+                android:value="${applicationId}.watchfacepush.wfs,${applicationId}.watchfacepush.cwf,${applicationId}.watchfacepush.overview" />
+            <meta-data
+                android:name="android.support.wearable.complications.HIDDEN"
+                android:value="true" />
+        </service>
+
+        <!-- IOB for the overview face: the number and the unit apart, so the face can show the unit
+             smaller and in grey. HIDDEN: only that face names it. SAFE_WATCH_FACES lists all the pushed
+             faces, as everywhere (PushedFaceManifestTest). -->
+        <service
+            android:name=".complications.OverviewIobComplication"
+            android:exported="true"
+            android:icon="@drawable/ic_ins"
+            android:label="@string/complication_iob_icon"
+            android:permission="com.google.android.wearable.permission.BIND_COMPLICATION_PROVIDER">
+            <intent-filter>
+                <action android:name="android.support.wearable.complications.ACTION_COMPLICATION_UPDATE_REQUEST" />
+            </intent-filter>
+
+            <meta-data
+                android:name="android.support.wearable.complications.SUPPORTED_TYPES"
+                android:value="SHORT_TEXT" />
+            <meta-data
+                android:name="android.support.wearable.complications.UPDATE_PERIOD_SECONDS"
+                android:value="300" />
+            <meta-data
+                android:name="android.support.wearable.complications.SAFE_WATCH_FACES"
+                android:value="${applicationId}.watchfacepush.wfs,${applicationId}.watchfacepush.cwf,${applicationId}.watchfacepush.overview" />
+            <meta-data
+                android:name="android.support.wearable.complications.HIDDEN"
+                android:value="true" />
+        </service>
+
+        <!-- COB for the overview face: the COB number apart from the carbs for later, so the face can
+             show them as the phone does. HIDDEN: only that face names it. SAFE_WATCH_FACES lists all the pushed
+             faces, as everywhere (PushedFaceManifestTest). -->
+        <service
+            android:name=".complications.OverviewCobComplication"
+            android:exported="true"
+            android:icon="@drawable/ic_carbs"
+            android:label="@string/complication_cob_icon"
+            android:permission="com.google.android.wearable.permission.BIND_COMPLICATION_PROVIDER">
+            <intent-filter>
+                <action android:name="android.support.wearable.complications.ACTION_COMPLICATION_UPDATE_REQUEST" />
+            </intent-filter>
+
+            <meta-data
+                android:name="android.support.wearable.complications.SUPPORTED_TYPES"
+                android:value="SHORT_TEXT" />
+            <meta-data
+                android:name="android.support.wearable.complications.UPDATE_PERIOD_SECONDS"
+                android:value="300" />
+            <meta-data
+                android:name="android.support.wearable.complications.SAFE_WATCH_FACES"
+                android:value="${applicationId}.watchfacepush.wfs,${applicationId}.watchfacepush.cwf,${applicationId}.watchfacepush.overview" />
+            <meta-data
+                android:name="android.support.wearable.complications.HIDDEN"
+                android:value="true" />
+        </service>
+
+        <!-- The BG circle of the overview face, as a picture. HIDDEN: the picture has no age of the reading.
+             The overview face writes the age itself, from a count the watch keeps. Another face cannot, and a
+             reading without its age is not safe to show: an old one looks like a new one. -->
+        <service
+            android:name=".complications.circle.GlucoseCircleComplication"
+            android:exported="true"
+            android:icon="@drawable/ic_sgv"
+            android:label="@string/complication_glucose_circle"
+            android:permission="com.google.android.wearable.permission.BIND_COMPLICATION_PROVIDER">
+            <intent-filter>
+                <action android:name="android.support.wearable.complications.ACTION_COMPLICATION_UPDATE_REQUEST" />
+            </intent-filter>
+
+            <meta-data
+                android:name="android.support.wearable.complications.SUPPORTED_TYPES"
+                android:value="SMALL_IMAGE" />
+            <meta-data
+                android:name="android.support.wearable.complications.UPDATE_PERIOD_SECONDS"
+                android:value="60" />
+            <meta-data
+                android:name="android.support.wearable.complications.SAFE_WATCH_FACES"
+                android:value="${applicationId}.watchfacepush.wfs,${applicationId}.watchfacepush.cwf,${applicationId}.watchfacepush.overview" />
+            <meta-data
+                android:name="android.support.wearable.complications.HIDDEN"
+                android:value="true" />
+        </service>
+
+        <!-- The age of the reading for the circle in both modes, and the reading and the ring of the ambient mode.
+             HIDDEN for the same reason as the Custom watchface ambient sources: the face binds it by name. -->
+        <service
+            android:name=".complications.circle.GlucoseCircleAmbientComplication"
+            android:exported="true"
+            android:icon="@drawable/ic_sgv"
+            android:label="@string/complication_glucose_circle_ambient"
+            android:permission="com.google.android.wearable.permission.BIND_COMPLICATION_PROVIDER">
+            <intent-filter>
+                <action android:name="android.support.wearable.complications.ACTION_COMPLICATION_UPDATE_REQUEST" />
+            </intent-filter>
+
+            <meta-data
+                android:name="android.support.wearable.complications.SUPPORTED_TYPES"
+                android:value="LONG_TEXT" />
+            <meta-data
+                android:name="android.support.wearable.complications.UPDATE_PERIOD_SECONDS"
+                android:value="300" />
+            <meta-data
+                android:name="android.support.wearable.complications.SAFE_WATCH_FACES"
+                android:value="${applicationId}.watchfacepush.wfs,${applicationId}.watchfacepush.cwf,${applicationId}.watchfacepush.overview" />
+            <meta-data
+                android:name="android.support.wearable.complications.HIDDEN"
+                android:value="true" />
         </service>
 
         <service
@@ -370,7 +657,7 @@
                 android:value="300" />
             <meta-data
                 android:name="android.support.wearable.complications.SAFE_WATCH_FACES"
-                android:value="${applicationId}.watchfacepush.aapsv4" />
+                android:value="${applicationId}.watchfacepush.wfs,${applicationId}.watchfacepush.cwf,${applicationId}.watchfacepush.overview" />
         </service>
 
         <service
@@ -385,7 +672,7 @@
 
             <meta-data
                 android:name="android.support.wearable.complications.SUPPORTED_TYPES"
-                android:value="SHORT_TEXT" />
+                android:value="RANGED_VALUE,SHORT_TEXT" />
             <meta-data
                 android:name="android.support.wearable.complications.UPDATE_PERIOD_SECONDS"
                 android:value="300" />
@@ -463,7 +750,7 @@
                 android:value="300" />
             <meta-data
                 android:name="android.support.wearable.complications.SAFE_WATCH_FACES"
-                android:value="${applicationId}.watchfacepush.aapsv4" />
+                android:value="${applicationId}.watchfacepush.wfs,${applicationId}.watchfacepush.cwf,${applicationId}.watchfacepush.overview" />
         </service>
 
         <service
@@ -496,7 +783,7 @@
 
             <meta-data
                 android:name="android.support.wearable.complications.SAFE_WATCH_FACES"
-                android:value="${applicationId}.watchfacepush.aapsv4" />
+                android:value="${applicationId}.watchfacepush.wfs,${applicationId}.watchfacepush.cwf,${applicationId}.watchfacepush.overview" />
             <meta-data
                 android:name="android.support.wearable.complications.SUPPORTED_TYPES"
                 android:value="SHORT_TEXT" />
@@ -524,6 +811,48 @@
         </service>
 
         <service
+            android:name=".complications.RunningModeComplication"
+            android:exported="true"
+            android:icon="@drawable/ic_loop_closed_white"
+            android:label="@string/label_running_mode_title"
+            android:permission="com.google.android.wearable.permission.BIND_COMPLICATION_PROVIDER">
+            <intent-filter>
+                <action android:name="android.support.wearable.complications.ACTION_COMPLICATION_UPDATE_REQUEST" />
+            </intent-filter>
+
+            <meta-data
+                android:name="android.support.wearable.complications.SUPPORTED_TYPES"
+                android:value="SMALL_IMAGE,ICON" />
+            <meta-data
+                android:name="android.support.wearable.complications.UPDATE_PERIOD_SECONDS"
+                android:value="300" />
+            <meta-data
+                android:name="android.support.wearable.complications.SAFE_WATCH_FACES"
+                android:value="${applicationId}.watchfacepush.wfs,${applicationId}.watchfacepush.cwf,${applicationId}.watchfacepush.overview" />
+        </service>
+
+        <service
+            android:name=".complications.ReservoirComplication"
+            android:exported="true"
+            android:icon="@drawable/ic_reservoir"
+            android:label="@string/complication_reservoir"
+            android:permission="com.google.android.wearable.permission.BIND_COMPLICATION_PROVIDER">
+            <intent-filter>
+                <action android:name="android.support.wearable.complications.ACTION_COMPLICATION_UPDATE_REQUEST" />
+            </intent-filter>
+
+            <meta-data
+                android:name="android.support.wearable.complications.SUPPORTED_TYPES"
+                android:value="RANGED_VALUE,SHORT_TEXT" />
+            <meta-data
+                android:name="android.support.wearable.complications.UPDATE_PERIOD_SECONDS"
+                android:value="300" />
+            <meta-data
+                android:name="android.support.wearable.complications.SAFE_WATCH_FACES"
+                android:value="${applicationId}.watchfacepush.wfs,${applicationId}.watchfacepush.cwf,${applicationId}.watchfacepush.overview" />
+        </service>
+
+        <service
             android:name=".complications.UploaderBatteryComplication"
             android:exported="true"
             android:icon="@drawable/ic_battery_charging_wireless_50"
@@ -539,6 +868,9 @@
             <meta-data
                 android:name="android.support.wearable.complications.UPDATE_PERIOD_SECONDS"
                 android:value="300" />
+            <meta-data
+                android:name="android.support.wearable.complications.SAFE_WATCH_FACES"
+                android:value="${applicationId}.watchfacepush.wfs,${applicationId}.watchfacepush.cwf,${applicationId}.watchfacepush.overview" />
         </service>
 
         <service
@@ -733,6 +1065,11 @@
             android:exported="true"
             android:label="@string/menu_settings"
             android:taskAffinity="" />
+        <!-- Not exported: only ever opened from the watch face's own settings screen, in-process. -->
+        <activity
+            android:name=".interaction.ComplicationTypeSettingsActivity"
+            android:exported="false"
+            android:label="@string/pref_complication_type_priority" />
         <!-- taskAffinity="": activities launched from tiles/complications (NEW_TASK) get their own
              task, so back returns to the tile/watchface instead of a lingering main menu. Launches
              from within the app (no NEW_TASK) still stack in the caller's task as before. -->
@@ -750,6 +1087,22 @@
             android:exported="false"
             android:taskAffinity=""
             android:theme="@style/WearAppCompatDark" />
+        <!-- Starts the foreground services again after Android refused them in the background -->
+        <receiver
+            android:name=".comm.ForegroundStartReceiver"
+            android:exported="false" />
+        <!-- The "time to eat" timer: its alarm, and the buttons of its notification -->
+        <receiver
+            android:name=".eatreminder.EatReminderReceiver"
+            android:exported="false" />
+        <!-- The phone's alarm on the watch: the buttons of its notification, and its repeats -->
+        <receiver
+            android:name=".alarm.PhoneAlarmReceiver"
+            android:exported="false" />
+        <!-- The low alarm the watch raises by itself with direct-to-watch: Silence on its notification, and its swipe -->
+        <receiver
+            android:name=".watchdirect.WatchLowAlarmReceiver"
+            android:exported="false" />
         <activity
             android:name="androidx.wear.activity.ConfirmationActivity"
             android:exported="false"
@@ -765,6 +1118,15 @@
             android:exported="true"
             android:label="@string/menu_status"
             android:theme="@style/WearAppCompatDark" />
+        <service
+            android:name=".watchdirect.WatchDirectService"
+            android:exported="false"
+            android:foregroundServiceType="connectedDevice" />
+        <activity
+            android:name=".watchdirect.WatchDirectActivity"
+            android:exported="false"
+            android:taskAffinity=""
+            android:theme="@style/WearAppCompatDark" />
         <activity
             android:name=".interaction.activities.LoopStatusActivity"
             android:exported="true"
@@ -772,6 +1134,13 @@
             android:theme="@style/WearAppCompatDark" />
         <activity
             android:name=".interaction.activities.BgGraphActivity"
+            android:exported="true"
+            android:taskAffinity=""
+            android:theme="@style/WearAppCompatDark" />
+        <!-- Proof of concept for the WFF port, deliberately not in any menu: renders the Custom
+             watch face into a bitmap and shows it. Started with adb, see the class KDoc. -->
+        <activity
+            android:name=".interaction.activities.CwfRenderPreviewActivity"
             android:exported="true"
             android:taskAffinity=""
             android:theme="@style/WearAppCompatDark" />
@@ -841,6 +1210,21 @@
             android:name=".interaction.actions.RunningModeTimedActivity"
             android:exported="true"
             android:launchMode="singleInstance"
+            android:theme="@style/WearAppCompatDark" />
+
+        <!-- taskAffinity="": opened from the watchface by a complication tap; back returns to the watchface -->
+        <activity
+            android:name=".interaction.actions.RunningModePickerActivity"
+            android:exported="true"
+            android:taskAffinity=""
+            android:theme="@style/WearAppCompatDark" />
+
+        <!-- Opened by a tap on a temp target complication, from the main menu and from the tiles.
+             The system opens the activity of a tile button, so it is exported. -->
+        <activity
+            android:name=".interaction.actions.TempTargetPickerActivity"
+            android:exported="true"
+            android:taskAffinity=""
             android:theme="@style/WearAppCompatDark" />
 
         <activity

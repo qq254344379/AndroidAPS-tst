@@ -2,6 +2,7 @@ package app.aaps.plugins.source
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.os.Bundle
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import app.aaps.core.data.model.GV
@@ -13,10 +14,12 @@ import app.aaps.core.interfaces.configuration.Config
 import app.aaps.core.interfaces.db.PersistenceLayer
 import app.aaps.core.interfaces.logging.AAPSLogger
 import app.aaps.core.interfaces.logging.LTag
+import app.aaps.core.interfaces.notifications.NotificationManager
 import app.aaps.core.interfaces.plugin.PluginBase
 import app.aaps.core.interfaces.plugin.PluginDescription
 import app.aaps.core.interfaces.resources.ResourceHelper
 import app.aaps.core.interfaces.source.BgSource
+import app.aaps.core.interfaces.source.CalibrationMode
 import app.aaps.core.interfaces.utils.DateUtil
 import app.aaps.core.interfaces.utils.fabric.FabricPrivacy
 import app.aaps.core.keys.interfaces.Preferences
@@ -24,6 +27,11 @@ import app.aaps.core.keys.interfaces.TextRef
 import app.aaps.core.objects.workflow.LoggingWorker
 import app.aaps.core.objects.workflow.MetroWorkerCreator
 import app.aaps.core.ui.compose.icons.IcPluginMM640G
+import app.aaps.core.utils.receivers.DataInbox
+import app.aaps.core.utils.receivers.Inbox
+import app.aaps.plugins.source.cgmapps.CgmAppCatalog
+import app.aaps.plugins.source.cgmapps.CgmApps
+import app.aaps.plugins.source.cgmapps.calibrationMode
 import app.aaps.plugins.source.compose.BgSourceComposeContent
 import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.Assisted
@@ -34,6 +42,7 @@ import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.IntKey
 import dev.zacsweers.metro.SingleIn
 import dev.zacsweers.metro.binding
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import org.json.JSONArray
 import org.json.JSONException
@@ -41,11 +50,14 @@ import org.json.JSONException
 @ContributesIntoMap(AppScope::class, binding = binding<PluginBase>())
 @IntKey(420)
 @SingleIn(AppScope::class)
-class MM640gPlugin @Inject constructor(
+@Inject
+class MM640gPlugin(
     rh: ResourceHelper,
     aapsLogger: AAPSLogger,
     preferences: Preferences,
     config: Config,
+    notificationManager: NotificationManager,
+    private val cgmAppCatalog: CgmAppCatalog
 ) : AbstractBgSourcePlugin(
     pluginDescription = PluginDescription()
         .mainType(PluginType.BGSOURCE)
@@ -59,19 +71,29 @@ class MM640gPlugin @Inject constructor(
         .preferencesVisibleInSimpleMode(false)
         .description(TextRef.AndroidRes(R.string.description_source_mm640g)),
     ownPreferences = emptyList(),
-    aapsLogger, rh, preferences, config
+    aapsLogger, rh, preferences, config, notificationManager
 ), BgSource {
+
+    /** The 600 Series Uploader, which reads the pump: what the CGM button opens. */
+    override val appPackages: List<String>
+        get() = cgmAppCatalog.apps.packagesOf(CgmApps.MEDTRONIC_600_UPLOADER)
+
+    /** A Guardian or Enlite sensor on a 600 series pump is calibrated on the pump: AAPS has nothing to offer. */
+    override val calibrationMode: CalibrationMode
+        get() = cgmAppCatalog.firstInstalled(CgmApps.MEDTRONIC_600_UPLOADER).calibrationMode()
 
     // cannot be inner class because of needed injection
 
-    class MM640gWorker @AssistedInject constructor(
+    @AssistedInject
+    class MM640gWorker(
         @Assisted context: Context,
         @Assisted params: WorkerParameters,
         aapsLogger: AAPSLogger,
         fabricPrivacy: FabricPrivacy,
         private val mM640gPlugin: MM640gPlugin,
         private val dateUtil: DateUtil,
-        private val persistenceLayer: PersistenceLayer
+        private val persistenceLayer: PersistenceLayer,
+        private val dataInbox: DataInbox
     ) : LoggingWorker(context, params, Dispatchers.IO, aapsLogger, fabricPrivacy) {
 
         /**
@@ -84,14 +106,15 @@ class MM640gPlugin @Inject constructor(
             override fun create(context: Context, params: WorkerParameters): MM640gWorker
         }
 
-        @SuppressLint("CheckResult")
-        override suspend fun doWorkAndLog(): Result {
-            var ret = Result.success()
+        override suspend fun doWorkAndLog(): Result =
+            dataInbox.processAll(MM640gInbox, mM640gPlugin.isEnabled(), aapsLogger) { processBundle(it) }
 
-            if (!mM640gPlugin.isEnabled()) return Result.success(workDataOf("Result" to "Plugin not enabled"))
-            val collection = inputData.getString("collection") ?: return Result.failure(workDataOf("Error" to "missing collection"))
+        @SuppressLint("CheckResult")
+        private suspend fun processBundle(bundle: Bundle): Result {
+            var ret = Result.success()
+            val collection = bundle.getString("collection") ?: return Result.failure(workDataOf("Error" to "missing collection"))
             if (collection == "entries") {
-                val data = inputData.getString("data")
+                val data = bundle.getString("data")
                 aapsLogger.debug(LTag.BGSOURCE, "Received MM640g Data: $data")
                 if (!data.isNullOrEmpty()) {
                     try {
@@ -115,6 +138,9 @@ class MM640gPlugin @Inject constructor(
                         }
                         try {
                             persistenceLayer.insertCgmSourceData(Sources.MM640g, glucoseValues, emptyList(), null)
+                        } catch (e: CancellationException) {
+                            // The inbox puts this data back for the next run.
+                            throw e
                         } catch (e: Exception) {
                             ret = Result.failure(workDataOf("Error" to e.toString()))
                         }
@@ -130,3 +156,5 @@ class MM640gPlugin @Inject constructor(
         }
     }
 }
+
+object MM640gInbox : Inbox<Bundle>("mm640g-bg", MM640gPlugin.MM640gWorker::class.java)

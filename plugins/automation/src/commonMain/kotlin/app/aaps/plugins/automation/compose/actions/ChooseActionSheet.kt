@@ -1,9 +1,5 @@
 package app.aaps.plugins.automation.compose.actions
 
-import kotlin.reflect.KClass
-import app.aaps.core.keys.interfaces.TextRef
-import app.aaps.core.ui.compose.stringResource
-import app.aaps.plugins.automation.AutomationStrings
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -21,12 +17,15 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import app.aaps.core.keys.interfaces.TextRef
 import app.aaps.core.ui.compose.consumeOverscroll
+import app.aaps.core.ui.compose.rememberFullSheetState
+import app.aaps.core.ui.compose.stringResource
+import app.aaps.plugins.automation.AutomationStrings
 import app.aaps.plugins.automation.actions.Action
 import app.aaps.plugins.automation.actions.ActionAlarm
 import app.aaps.plugins.automation.actions.ActionCarePortalEvent
@@ -40,10 +39,13 @@ import app.aaps.plugins.automation.actions.ActionRunScene
 import app.aaps.plugins.automation.actions.ActionSMBChange
 import app.aaps.plugins.automation.actions.ActionSendSMS
 import app.aaps.plugins.automation.actions.ActionSettingsExport
+import app.aaps.plugins.automation.actions.ActionSmoothingChange
 import app.aaps.plugins.automation.actions.ActionStartTempTarget
 import app.aaps.plugins.automation.actions.ActionStopProcessing
+import app.aaps.plugins.automation.actions.ActionStopScene
 import app.aaps.plugins.automation.actions.ActionStopTempTarget
 import app.aaps.plugins.automation.compose.iconColor
+import kotlin.reflect.KClass
 
 enum class ActionCategory(val labelResId: TextRef) {
     Targets(AutomationStrings.automation_category_targets),
@@ -63,10 +65,12 @@ private fun actionCategoryOf(cls: KClass<*>): ActionCategory = when (cls) {
     ActionProfileSwitchPercent::class -> ActionCategory.Profile
 
     ActionSMBChange::class,
+    ActionSmoothingChange::class,
     ActionStopProcessing::class,
     ActionRunAutotune::class -> ActionCategory.Loop
 
     ActionRunScene::class,
+    ActionStopScene::class,
     ActionEnableScene::class,
     ActionDisableScene::class -> ActionCategory.Scenes
 
@@ -106,7 +110,7 @@ fun ChooseActionSheet(
     onPick: (ActionOption) -> Unit,
     onDismiss: () -> Unit
 ) {
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val sheetState = rememberFullSheetState()
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,

@@ -1,7 +1,6 @@
 package app.aaps.plugins.configuration.configBuilder
 
-import app.aaps.core.ui.CoreUiStrings
-import app.aaps.plugins.configuration.ConfigurationStrings
+import app.aaps.core.data.model.TE
 import app.aaps.core.data.plugin.PluginType
 import app.aaps.core.data.ue.Action
 import app.aaps.core.data.ue.Sources
@@ -9,27 +8,34 @@ import app.aaps.core.data.ue.ValueWithUnit
 import app.aaps.core.interfaces.aps.APS
 import app.aaps.core.interfaces.aps.Sensitivity
 import app.aaps.core.interfaces.calibration.Calibration
+import app.aaps.core.interfaces.configuration.AppExit
 import app.aaps.core.interfaces.configuration.Config
 import app.aaps.core.interfaces.configuration.ConfigBuilder
+import app.aaps.core.interfaces.configuration.PLUGIN_SETTLE_WAIT
+import app.aaps.core.interfaces.db.PersistenceLayer
 import app.aaps.core.interfaces.logging.AAPSLogger
 import app.aaps.core.interfaces.logging.LTag
 import app.aaps.core.interfaces.logging.UserEntryLogger
 import app.aaps.core.interfaces.plugin.ActivePlugin
+import app.aaps.core.interfaces.plugin.EnforcedState
 import app.aaps.core.interfaces.plugin.PluginBase
 import app.aaps.core.interfaces.pump.Pump
 import app.aaps.core.interfaces.pump.PumpSync
-import app.aaps.core.interfaces.configuration.AppExit
 import app.aaps.core.interfaces.resources.TextResolver
 import app.aaps.core.interfaces.rx.bus.RxBus
 import app.aaps.core.interfaces.rx.events.EventAppExit
 import app.aaps.core.interfaces.rx.events.EventConfigBuilderChange
 import app.aaps.core.interfaces.smoothing.Smoothing
 import app.aaps.core.interfaces.source.BgSource
+import app.aaps.core.interfaces.source.activeBgSourceOrNull
 import app.aaps.core.interfaces.sync.NsClient
 import app.aaps.core.keys.BooleanComposedKey
 import app.aaps.core.keys.BooleanNonKey
+import app.aaps.core.keys.IntNonKey
 import app.aaps.core.keys.StringNonKey
 import app.aaps.core.keys.interfaces.Preferences
+import app.aaps.core.ui.CoreUiStrings
+import app.aaps.plugins.configuration.ConfigurationStrings
 import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.ContributesBinding
 import dev.zacsweers.metro.Inject
@@ -42,12 +48,15 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 // Scoped, so every caller shares one config builder.
 @ContributesBinding(AppScope::class)
 @SingleIn(AppScope::class)
-class ConfigBuilderImpl @Inject constructor(
+@Inject
+class ConfigBuilderImpl(
     private val aapsLogger: AAPSLogger,
     private val rh: TextResolver,
     private val preferences: Preferences,
@@ -56,20 +65,50 @@ class ConfigBuilderImpl @Inject constructor(
     private val uel: UserEntryLogger,
     private val pumpSync: PumpSync,
     private val appExit: AppExit,
-    private val config: Config
+    private val config: Config,
+    private val persistenceLayer: PersistenceLayer
 ) : ConfigBuilder {
 
     private val scope = CoroutineScope(Dispatchers.Default + Job())
 
-    override fun initialize() {
-        loadSettings()
-        setAlwaysEnabledPluginsEnabled()
+    override fun initialize(): List<Job> {
+        // Collected and returned, not dropped: these are only scheduled, so without waiting for them the
+        // caller carries on against plugins that are enabled but not yet started. That is the difference
+        // that made the two start paths give different guarantees (plan bug 12) - applyConfiguration below
+        // waits, this one left it to the caller and nobody did it.
+        val started = loadSettings() + applyEnforcedPluginStates()
         // Seed the synthetic ActivePlugin mirror from the local selection — MASTER ONLY. On a client this is
         // intentionally skipped: now that these keys are Bidirectional, a startup put would publish the
         // client's (possibly stale) local selection and clobber the master. The client's mirror is instead
         // driven by the master's push and by the client's own gated switches (both already non-clobbering).
         if (!config.AAPSCLIENT) regenerateActivePluginKeys()
         startActivePluginObservers()   // adopt sync-driven selection changes (master↔client)
+        observeSensorLifetime()
+        return started
+    }
+
+    override suspend fun applyConfiguration() {
+        // Same three steps as initialize(), but the plugin jobs are collected and waited for.
+        val sourceBefore = activePlugin.activeBgSourceOrNull()
+        val started = loadSettings() + applyEnforcedPluginStates()
+        onBgSourceChanged(sourceBefore)   // an imported configuration can select another BG source
+        if (!config.AAPSCLIENT) regenerateActivePluginKeys()
+        startActivePluginObservers()
+        observeSensorLifetime()
+        // Bounded, because a plugin's onStop/onStart may itself wait on something - a pump driver
+        // disconnecting, for one - and the caller of this holds the command queue while it runs. A
+        // plugin that will not settle must not take the queue down with it; the timeout logs and
+        // moves on, leaving that plugin to finish in its own time.
+        val settled = withTimeoutOrNull(PLUGIN_SETTLE_WAIT) { started.joinAll() }
+        if (settled == null)
+            aapsLogger.warn(LTag.CONFIGBUILDER, "Plugins did not settle within $PLUGIN_SETTLE_WAIT after applying configuration")
+        // Tell the app the selection changed. `initialize` has no need to - nothing is on screen yet -
+        // but this runs on a live app, and without it the change is invisible: every screen holding the
+        // old active plugin keeps drawing it. Importing a file that selects a different pump left the
+        // whole UI still showing the previous one, which is what `performPluginSwitch` emits these for.
+        rxBus.send(EventConfigBuilderChange())
+        _activeSelectionChanges.tryEmit(Unit)
+        logPluginStatus()
     }
 
     // ---- Active-plugin selection as synced keys (PR2: dual-write; the bespoke RunningConfiguration fields
@@ -116,10 +155,18 @@ class ConfigBuilderImpl @Inject constructor(
      *  master must adopt client→master pushes (Bidirectional); a client-only gate is the known automation
      *  regression. Echo is broken by `!isEnabled`: a self-write always names the currently-enabled plugin, so
      *  it self-skips; only a genuinely different (remote) selection switches (setPluginEnabled does the lifecycle). */
+    // Cancelled and relaunched on every call, so this is idempotent. It has to be: `applyConfiguration`
+    // runs it again on a live app, and a second collector per key would mean every later selection
+    // change - including one pushed by the master - ran performPluginSwitch twice, silently, once more
+    // for each import the user had done in that session.
+    private val activePluginObservers = mutableListOf<Job>()
+
     private fun startActivePluginObservers() {
+        activePluginObservers.forEach { it.cancel() }
+        activePluginObservers.clear()
         syncedSelectionTypes.forEach { type ->
             val key = activePluginKey(type) ?: return@forEach
-            scope.launch {
+            activePluginObservers += scope.launch {
                 preferences.observe(key).drop(1).collect { incoming ->
                     if (incoming.isEmpty()) return@collect
                     val plugin = activePlugin.getSpecificPluginsList(type).firstOrNull { it.pluginId == incoming } ?: return@collect
@@ -129,18 +176,31 @@ class ConfigBuilderImpl @Inject constructor(
         }
     }
 
-    private fun setAlwaysEnabledPluginsEnabled() {
-        for (plugin in activePlugin.getPluginsList()) {
-            if (plugin.pluginDescription.alwaysEnabled) plugin.setPluginEnabled(plugin.getType(), true)
+    /**
+     * Brings every plugin's state in line with what this build enforces.
+     *
+     * Returns the start jobs, for a caller that has to wait for them (see [applyConfiguration]). A forced-off
+     * plugin is stopped here for the same reason a forced-on one is started: `isEnabled` already answers
+     * correctly either way, but the state has to follow so `onStop` runs and its work is torn down.
+     */
+    private fun applyEnforcedPluginStates(): List<Job> =
+        activePlugin.getPluginsList().mapNotNull { plugin ->
+            when (plugin.enforcedState()) {
+                EnforcedState.Enabled  -> plugin.setPluginEnabled(plugin.getType(), true)
+                EnforcedState.Disabled -> plugin.setPluginEnabled(plugin.getType(), false)
+                null                   -> null
+            }
         }
-    }
 
     override fun storeSettings(from: String) {
         aapsLogger.debug(LTag.CONFIGBUILDER, "Storing settings from: $from")
+        // Jobs ignored on purpose: storeSettings runs on a live app where the selection is already
+        // settled, so verify normally elects nothing and schedules nothing. The path that must wait is
+        // applyConfiguration, and it goes through loadSettings.
         activePlugin.verifySelectionInCategories()
         for (p in activePlugin.getPluginsList()) {
             val type = p.getType()
-            if (p.pluginDescription.alwaysEnabled) continue
+            if (p.enforcedState() != null) continue   // enforced: nothing to persist, so lifting it returns the user to their own choice
             savePref(p, type)
         }
     }
@@ -151,23 +211,25 @@ class ConfigBuilderImpl @Inject constructor(
         aapsLogger.debug(LTag.CONFIGBUILDER, "Storing: " + BooleanComposedKey.ConfigBuilderEnabled.composeKey(composed) + ":" + p.isEnabled())
     }
 
-    private fun loadSettings() {
+    /** Returns the start/stop jobs, for a caller that has to wait for them (see [applyConfiguration]). */
+    private fun loadSettings(): List<Job> {
         aapsLogger.debug(LTag.CONFIGBUILDER, "Loading stored settings")
-        for (p in activePlugin.getPluginsList()) {
-            val type = p.getType()
-            loadPref(p, type)
-        }
-        activePlugin.verifySelectionInCategories()
+        val jobs = activePlugin.getPluginsList().mapNotNull { p -> loadPref(p, p.getType()) }
+        // verifySelectionInCategories elects the active plugin per category, and electing one enables it.
+        // Its jobs belong in the same list, or applyConfiguration would wait only for the plugins loadPref
+        // touched and carry on while a plugin elected here was still starting.
+        return jobs + activePlugin.verifySelectionInCategories()
     }
 
-    private fun loadPref(p: PluginBase, type: PluginType) {
+    private fun loadPref(p: PluginBase, type: PluginType): Job? {
         val composed = composedKeyFor(p, type)
         val existing = preferences.getIfExists(BooleanComposedKey.ConfigBuilderEnabled, composed)
-        if (existing != null) p.setPluginEnabled(type, existing)
-        else if (p.getType() == type && (p.pluginDescription.enableByDefault || p.pluginDescription.alwaysEnabled)) {
-            p.setPluginEnabled(type, true)
-        }
+        val job =
+            if (existing != null) p.setPluginEnabled(type, existing)
+            else if (p.getType() == type && p.enforcedState() == EnforcedState.Enabled) p.setPluginEnabled(type, true)
+            else null
         aapsLogger.debug(LTag.CONFIGBUILDER, "Loaded: " + BooleanComposedKey.ConfigBuilderEnabled.composeKey(composed) + ":" + p.isEnabled(type))
+        return job
     }
 
     private fun logPluginStatus() {
@@ -247,13 +309,63 @@ class ConfigBuilderImpl @Inject constructor(
                 }
             }
         }
+        val sourceBefore = activePlugin.activeBgSourceOrNull()
         changedPlugin.setPluginEnabled(type, enabled)
         processOnEnabledCategoryChanged(changedPlugin, type)
         storeSettings("RemoteConfiguration")
+        onBgSourceChanged(sourceBefore)   // after storeSettings: the new source is active only once the selection is verified
         syncActivePluginKey(type)   // mirror the new selection into the synced ActivePlugin key (echo-guarded)
         rxBus.send(EventConfigBuilderChange())
         _activeSelectionChanges.tryEmit(Unit)   // post-commit: refresh the Configuration screen after the switch is applied
         logPluginStatus()
+    }
+
+    private var sensorLifetimeObserver: Job? = null
+
+    /**
+     * Keeps the lifetime the active BG source reports in `IntNonKey.SensorLifetimeHours`, so no driver writes the key.
+     * Written only when it changes: it syncs out. An unknown lifetime (0) keeps the last one, see
+     * [BgSource.sensorLifetimeHours]. Safe to call again: the observer before it ends. Master only, as [onBgSourceChanged].
+     */
+    private fun observeSensorLifetime() {
+        sensorLifetimeObserver?.cancel()
+        if (config.AAPSCLIENT) return
+        val source = activePlugin.activeBgSourceOrNull() ?: return
+        sensorLifetimeObserver = scope.launch {
+            source.sensorLifetimeHours.collect { hours ->
+                if (hours > 0 && preferences.get(IntNonKey.SensorLifetimeHours) != hours) preferences.put(IntNonKey.SensorLifetimeHours, hours)
+            }
+        }
+    }
+
+    /**
+     * What belongs to the BG source in use, when the active source really changed.
+     *
+     * - The sensor lifetime becomes the new source's ([BgSource.sensorLifetimeHours], 0 when it does not know it), so
+     *   the sensor age limits of the old sensor do not stay.
+     * - A calibration pairs a finger stick with a reading of the BG source in use at that time. Another source gives
+     *   other readings, so the pairs no longer fit it. The pairs of the current sensor session are marked invalid: the
+     *   calibration plugin uses only those. Older ones it never uses again, and without a session start it corrects
+     *   nothing.
+     *
+     * Master only. A client has no source of its own: the lifetime reaches it with the synced settings, the invalid
+     * entries through Nightscout. No confirmation: switching the source is the user's own decision, and the pairs are
+     * useless after it. Each entry is logged as removed, with the new source as the note.
+     */
+    private fun onBgSourceChanged(sourceBefore: BgSource?) {
+        if (config.AAPSCLIENT) return
+        val sourceAfter = activePlugin.activeBgSourceOrNull()
+        if (sourceBefore == null || sourceAfter == null || sourceBefore === sourceAfter) return
+        sensorLifetimeObserver?.cancel()
+        preferences.put(IntNonKey.SensorLifetimeHours, sourceAfter.sensorLifetimeHours.value)
+        observeSensorLifetime()
+        val note = (sourceAfter as? PluginBase)?.let { plugin -> plugin.pluginDescription.pluginName?.let { rh.gsNotLocalised(it) } ?: plugin.pluginId }
+        scope.launch {
+            val sessionStart = persistenceLayer.getLastTherapyRecordUpToNow(TE.Type.SENSOR_CHANGE)?.timestamp ?: return@launch
+            val entries = persistenceLayer.getValidCalibrationEntriesSince(sessionStart)
+            if (entries.isNotEmpty()) aapsLogger.info(LTag.CONFIGBUILDER, "BG source changed to $note: ${entries.size} calibrations reset")
+            entries.forEach { persistenceLayer.invalidateCalibrationEntry(it.id, Action.CALIBRATION_REMOVED, Sources.ConfigBuilder, note, emptyList()) }
+        }
     }
 
     override fun processOnEnabledCategoryChanged(changedPlugin: PluginBase, type: PluginType) {
@@ -307,4 +419,5 @@ class ConfigBuilderImpl @Inject constructor(
      */
     private fun composedKeyFor(p: PluginBase, type: PluginType): String =
         type.name + "_" + (p::class.simpleName ?: "")
+
 }

@@ -3,7 +3,6 @@ package app.aaps
 import android.Manifest
 import android.annotation.SuppressLint
 import android.content.ActivityNotFoundException
-import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
@@ -17,6 +16,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.browser.customtabs.CustomTabsIntent
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
 import androidx.compose.runtime.Composable
@@ -25,7 +26,9 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
 import androidx.core.app.ActivityCompat
 import androidx.core.net.toUri
 import androidx.fragment.app.FragmentActivity
@@ -44,6 +47,7 @@ import app.aaps.appshell.navigation.appNavGraph
 import app.aaps.appshell.navigation.handleNotificationAction
 import app.aaps.appshell.navigation.handleQuickLaunchAction
 import app.aaps.appshell.navigation.handleSearchResultClick
+import app.aaps.appshell.navigation.openAlertKinds
 import app.aaps.core.interfaces.bgQualityCheck.BgQualityCheck
 import app.aaps.core.interfaces.clientcontrol.ClientControlActionDispatcher
 import app.aaps.core.interfaces.configuration.Config
@@ -56,7 +60,6 @@ import app.aaps.core.interfaces.maintenance.FileListProvider
 import app.aaps.core.interfaces.navigation.ElementType
 import app.aaps.core.interfaces.notifications.AlarmSound
 import app.aaps.core.interfaces.notifications.NotificationId
-import app.aaps.core.interfaces.notifications.NotificationLevel
 import app.aaps.core.interfaces.notifications.NotificationManager
 import app.aaps.core.interfaces.overview.graph.OverviewDataCache
 import app.aaps.core.interfaces.plugin.ActivePlugin
@@ -71,37 +74,37 @@ import app.aaps.core.interfaces.queue.CommandQueue
 import app.aaps.core.interfaces.resources.ResourceHelper
 import app.aaps.core.interfaces.rx.bus.RxBus
 import app.aaps.core.interfaces.rx.events.EventShowDialog
-import app.aaps.core.interfaces.source.DexcomBoyda
 import app.aaps.core.interfaces.sync.NsClient
 import app.aaps.core.interfaces.ui.IconsProvider
+import app.aaps.core.interfaces.ui.SnackbarHostPresence
 import app.aaps.core.interfaces.ui.UiInteraction
+import app.aaps.core.interfaces.ui.UiRestart
 import app.aaps.core.interfaces.utils.DateUtil
 import app.aaps.core.interfaces.utils.DecimalFormatter
 import app.aaps.core.interfaces.utils.fabric.FabricPrivacy
 import app.aaps.core.keys.BooleanKey
-import app.aaps.core.keys.BooleanNonKey
 import app.aaps.core.keys.StringKey
 import app.aaps.core.keys.interfaces.Preferences
 import app.aaps.core.keys.interfaces.VisibilityContext
 import app.aaps.core.objects.crypto.CryptoUtil
+import app.aaps.core.ui.compose.FallbackViewModelFactory
 import app.aaps.core.ui.compose.MetroAppCompatActivity
 import app.aaps.core.ui.compose.MetroViewModelFactoryOwner
 import app.aaps.core.ui.compose.navigation.NavigationRequest
-import app.aaps.core.ui.compose.preference.PreferenceSubScreenDef
-import app.aaps.core.ui.compose.pump.PumpActivityDialog
 import app.aaps.core.ui.compose.pump.PumpCommunicationStatus
-import app.aaps.core.ui.locale.LocaleHelper
-import app.aaps.core.ui.search.SearchableItem
 import app.aaps.core.utils.isRunningRealPumpTest
+import app.aaps.implementation.alerts.AndroidAlertPlatform
 import app.aaps.implementation.plugin.PluginPermissionsImpl
 import app.aaps.implementation.protection.BiometricCheck
 import app.aaps.plugins.automation.AutomationRuntime
 import app.aaps.plugins.configuration.setupwizard.SWDefinition
-import app.aaps.plugins.source.DexcomPlugin
-import app.aaps.plugins.source.activities.RequestDexcomPermissionActivity
+import app.aaps.settingsstore.AndroidStorage
+import app.aaps.settingsstore.SettingsUnreadableActivity
 import app.aaps.ui.compose.configuration.ConfigurationViewModel
 import app.aaps.ui.compose.insulinManagement.InsulinManagementViewModel
 import app.aaps.ui.compose.loopSheet.LoopActionViewModel
+import app.aaps.ui.compose.main.AppLockGate
+import app.aaps.ui.compose.main.AppLockState
 import app.aaps.ui.compose.main.MainViewModel
 import app.aaps.ui.compose.main.OverviewScreen
 import app.aaps.ui.compose.maintenance.ImportViewModel
@@ -110,6 +113,7 @@ import app.aaps.ui.compose.manageSheet.ManageViewModel
 import app.aaps.ui.compose.overview.chips.ChipsViewModel
 import app.aaps.ui.compose.overview.graphs.GraphViewModel
 import app.aaps.ui.compose.overview.statusLights.StatusViewModel
+import app.aaps.ui.compose.alertKinds.openAlarmOverOtherAppsPage
 import app.aaps.ui.compose.permissionsSheet.PermissionsSheet
 import app.aaps.ui.compose.permissionsSheet.PermissionsSideEffect
 import app.aaps.ui.compose.permissionsSheet.PermissionsViewModel
@@ -138,9 +142,11 @@ import app.aaps.core.ui.R as CoreUiR
 class ComposeMainActivity : MetroAppCompatActivity() {
 
     @Inject lateinit var rxBus: RxBus
+    @Inject lateinit var snackbarHostPresence: SnackbarHostPresence
     @Inject lateinit var rh: ResourceHelper
     @Inject lateinit var aapsLogger: AAPSLogger
     @Inject lateinit var preferences: Preferences
+    @Inject lateinit var uiRestart: UiRestart
     @Inject lateinit var decimalFormatter: DecimalFormatter
     @Inject lateinit var iconsProvider: IconsProvider
     @Inject lateinit var uiInteraction: UiInteraction
@@ -159,10 +165,10 @@ class ComposeMainActivity : MetroAppCompatActivity() {
     @Inject lateinit var config: Config
     @Inject lateinit var profileUtil: ProfileUtil
     @Inject lateinit var visibilityContext: VisibilityContext
-    @Inject lateinit var dexcomBoyda: DexcomBoyda
     @Inject lateinit var persistenceLayer: PersistenceLayer
     @Inject lateinit var prefFileList: FileListProvider
     @Inject lateinit var notificationManager: NotificationManager
+    @Inject lateinit var alertPlatform: AndroidAlertPlatform
     @Inject lateinit var dateUtil: DateUtil
     @Inject lateinit var builtInSearchables: BuiltInSearchables
     @Inject lateinit var bolusProgressData: BolusProgressData
@@ -177,11 +183,21 @@ class ComposeMainActivity : MetroAppCompatActivity() {
     private var requestMultiplePermissions: ActivityResultLauncher<Array<String>>? = null
     private var onPermissionResultDenied: ((List<String>) -> Unit)? = null
 
+    /** Set when this activity is recreated because of a `UiRestart` request, so its view models go too. */
+    private var rebuildingForRestart = false
+
     /**
      * The factory `by viewModels()` uses.
      */
     override val defaultViewModelProviderFactory: ViewModelProvider.Factory
-        get() = (applicationContext as MetroViewModelFactoryOwner).metroViewModelFactory
+        get() = FallbackViewModelFactory(
+            primary = (applicationContext as MetroViewModelFactoryOwner).metroViewModelFactory,
+            // Anything the graph does not contribute still has to be buildable. AndroidX creates its
+            // own view models through this activity - BiometricPrompt makes a BiometricViewModel -
+            // and handing out the Metro factory alone made that throw, taking the biometric prompt
+            // down and with it the Configuration screen and profile editing.
+            fallback = super.defaultViewModelProviderFactory
+        )
 
     // View models, built by Metro - each carries @ContributesIntoMap and @ViewModelKey.
     private val mainViewModel: MainViewModel by viewModels()
@@ -220,11 +236,28 @@ class ComposeMainActivity : MetroAppCompatActivity() {
     private val disposable = CompositeDisposable()
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        if (AndroidStorage.failure != null) {
+            // The settings cannot be opened, and AAPS is not started. This activity is not injected then (see
+            // MainApp.injectMembers): it only hands over. finish() here skips onStart and onResume.
+            super.onCreate(savedInstanceState)
+            startActivity(Intent(this, SettingsUnreadableActivity::class.java))
+            finish()
+            return
+        }
+        // Recreated in another language: the one picked in AAPS (Android 13 and newer), or the phone's while AAPS
+        // follows it. Android recreates this screen itself then, and keeps the view models, with the text they built in
+        // the old language. So they go. Before super.onCreate, so that none is made from the old store first.
+        if (savedInstanceState != null && savedInstanceState.getString(STATE_LANGUAGE) != resources.configuration.locales.toLanguageTags())
+            viewModelStore.clear()
         // Bar icon color is kept in sync with the AAPS-effective theme reactively
         // from inside AapsTheme via a SideEffect on WindowInsetsControllerCompat,
         // so a plain enableEdgeToEdge() here is enough.
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        // Other apps may not draw over AAPS: an overlay could hide what a tap really does, for example on a bolus
+        // confirmation. It also covers the dialogs, because this window stays visible under them. System and
+        // accessibility overlays still show. Needs HIDE_OVERLAY_WINDOWS.
+        window.setHideOverlayWindows(true)
 
         // Activity result launchers (from base class)
         accessTree = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
@@ -288,10 +321,6 @@ class ComposeMainActivity : MetroAppCompatActivity() {
             // The biometric prompt is the only platform-specific part of protection. The host used
             // to be handed the activity; it captures it here instead, which is what let the host
             // itself move to commonMain.
-            showBiometric = { title, onGranted, onCancelled, onDenied ->
-                if (activity != null) BiometricCheck.biometricPrompt(activity, title, rxBus, onGranted, onCancelled, onDenied, passwordCheck)
-                else onCancelled()
-            },
             showBiometricSimple = { title, onSuccess, onFallback, onCancel ->
                 if (activity != null) BiometricCheck.biometricPromptSimple(activity, title, rxBus, onSuccess, onFallback, onCancel)
                 else onFallback()
@@ -300,13 +329,21 @@ class ComposeMainActivity : MetroAppCompatActivity() {
             visibilityContext = visibilityContext,
             nsClient = nsClient,
             rxBus = rxBus,
+            snackbarHostPresence = snackbarHostPresence,
             clientControlActionDispatcher = clientControlActionDispatcher,
+            bolusProgressData = bolusProgressData,
+            commandQueue = commandQueue,
+            pumpCommunicationStatus = pumpCommunicationStatus,
             // The two per-build bitmaps the shared root cannot paint itself.
             appIcon = { modifier -> Image(painterResource(iconsProvider.getIcon()), null, modifier) },
             splashLogo = { modifier -> Image(painterResource(CoreUiR.drawable.splash_logo), null, modifier) },
             // The Activity keeps a reference so an incoming intent can route without the composition.
             onNavControllerReady = { navController = it },
             onClose = { finish() },
+            // An instrumented pump test starts with an empty preference store, so without this every
+            // one of them would open the wizard instead of the screen it means to drive. The check is
+            // androidMain only, which is why the shared root takes it as a parameter.
+            suppressSetupWizard = isRunningRealPumpTest(),
             content = { navController -> AppContent(navController) }
         )
     }
@@ -326,16 +363,9 @@ class ComposeMainActivity : MetroAppCompatActivity() {
             onDispose { navController.removeOnDestinationChangedListener(listener) }
         }
 
-        // Auto-launch setup wizard on first run
-        LaunchedEffect(Unit) {
-            if (!preferences.get(BooleanNonKey.GeneralSetupWizardProcessed) && !isRunningRealPumpTest()) {
-                protectionCheck.requestProtection(ProtectionCheck.Protection.PREFERENCES) { result ->
-                    if (result == ProtectionResult.GRANTED) {
-                        navController.navigate(AppRoute.SetupWizard.route)
-                    }
-                }
-            }
-        }
+        // The first-run setup wizard used to be opened here, which is why only Android ever offered
+        // it. It is in `AapsAppRoot` now, so desktop and iOS get it too; this shell only says when to
+        // keep it shut - see `suppressSetupWizard` where AapsAppRoot is called below.
 
         // Permissions bottom sheet
         val permState by permissionsViewModel.uiState.collectAsStateWithLifecycle()
@@ -371,9 +401,6 @@ class ComposeMainActivity : MetroAppCompatActivity() {
                                     permissionsSnackbarHostState.showSnackbar(getString(app.aaps.ui.R.string.permission_directory_picker_error))
                                 }
 
-                            effect.group.permissions.contains(DexcomPlugin.PERMISSION)                                  ->
-                                startActivity(Intent(this@ComposeMainActivity, RequestDexcomPermissionActivity::class.java))
-
                             effect.group.permissions.contains(Manifest.permission.POST_NOTIFICATIONS)                   ->
                                 startActivity(
                                     Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
@@ -382,14 +409,30 @@ class ComposeMainActivity : MetroAppCompatActivity() {
                                 )
 
                             effect.group.permissions.contains(Manifest.permission.SCHEDULE_EXACT_ALARM)                 ->
-                                startActivity(
-                                    Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM).apply {
-                                        data = "package:$packageName".toUri()
+                                // Every user can get here now, not only EOPatch users. If a ROM has no screen
+                                // for this intent, open the app's own settings page instead of crashing.
+                                try {
+                                    startActivity(
+                                        Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM).apply {
+                                            data = "package:$packageName".toUri()
+                                        }
+                                    )
+                                } catch (_: ActivityNotFoundException) {
+                                    val _ = runCatching {
+                                        startActivity(
+                                            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                                                data = "package:$packageName".toUri()
+                                            }
+                                        )
                                     }
-                                )
+                                }
 
                             effect.group.permissions.contains(PluginPermissionsImpl.PERMISSION_NOTIFICATION_LISTENER)   ->
                                 startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+
+                            // The same page as the setting under Alerts
+                            effect.group.permissions.contains(Manifest.permission.SYSTEM_ALERT_WINDOW)                  ->
+                                openAlarmOverOtherAppsPage(this@ComposeMainActivity)
                         }
 
                     is PermissionsSideEffect.ShowError ->
@@ -412,23 +455,32 @@ class ComposeMainActivity : MetroAppCompatActivity() {
             }
         }
 
-        if (permState.showSheet) {
+        // A sheet is a window of its own, so the lock cover cannot hide it
+        if (permState.showSheet && appLock.value == AppLockState.OPEN) {
             PermissionsSheet(
                 items = permState.items,
                 snackbarHostState = permissionsSnackbarHostState,
                 onRequestPermission = { permissionsViewModel.requestPermission(it) },
+                onDecline = { permissionsViewModel.decline(it) },
                 onDismiss = { permissionsViewModel.dismissSheet() }
             )
         }
 
-        val state by mainViewModel.uiState.collectAsStateWithLifecycle()
-        val bolusState by bolusProgressData.state.collectAsStateWithLifecycle()
-        val pumpStatusBanner by pumpCommunicationStatus.statusBannerFlow.collectAsStateWithLifecycle()
-        val pumpQueueStatus by pumpCommunicationStatus.queueStatusFlow.collectAsStateWithLifecycle()
+        AppLockGate(
+            state = appLock.value,
+            refusedMessage = stringResource(R.string.authorizationfailed),
+            onRefused = { finish() }
+        ) {
+            AppNavHost(navController)
+        }
+    }
 
+    @Composable
+    private fun AppNavHost(navController: NavHostController) {
         NavHost(
             navController = navController,
-            startDestination = AppRoute.Main.route
+            startDestination = AppRoute.Main.route,
+            modifier = Modifier.background(MaterialTheme.colorScheme.background)
         ) {
             appNavGraph(
                 navController = navController,
@@ -460,7 +512,7 @@ class ComposeMainActivity : MetroAppCompatActivity() {
                 visibilityContext = visibilityContext,
                 onNavigationRequest = { request, nc -> handleNavigationRequest(request, nc) },
                 onShowDeliveryError = { comment, title ->
-                    uiInteraction.runAlarm(comment, rh.gs(title), AlarmSound.BOLUS_ERROR)
+                    uiInteraction.runAlarm(UiInteraction.KEY_COMMAND_FAILED, comment, rh.gs(title), AlarmSound.BOLUS_ERROR)
                 },
                 withProtection = { protection, action -> navigator(navController).guarded(protection, action) },
                 requestEditModeAuthorization = { onGranted ->
@@ -477,7 +529,6 @@ class ComposeMainActivity : MetroAppCompatActivity() {
                     }
                 },
                 onRequestPermission = { group -> permissionsViewModel.requestPermission(group) },
-                findScreenDef = { key -> findScreenDef(key) },
                 overview = {
                     OverviewScreen(
                         mainViewModel = mainViewModel,
@@ -502,8 +553,7 @@ class ComposeMainActivity : MetroAppCompatActivity() {
                         clientControlActionDispatcher = clientControlActionDispatcher,
                         commandQueue = commandQueue,
                         pumpCommunicationStatus = pumpCommunicationStatus,
-                        appName = getString(R.string.app_name),
-                        authorizationFailedMessage = getString(R.string.authorizationfailed),
+                        appName = stringResource(R.string.app_name),
                         onNavigate = { request -> handleNavigationRequest(request, navController) },
                         onSearchResultClick = { entry -> handleSearchResultClick(entry, navController) },
                         onNotificationActionClick = { notification -> handleNotificationAction(notification.id, navController) },
@@ -537,93 +587,45 @@ class ComposeMainActivity : MetroAppCompatActivity() {
                             startActivity(intent)
                         },
                         onRecreateActivity = { recreate() },
-                        onAuthorizationFailed = { finish() },
-                        autoShowNotificationSheet = _autoShowNotifications.value,
-                        onAutoShowConsumed = { _autoShowNotifications.value = false }
+                        autoShowNotificationSheet = _autoShowNotifications.value && appLock.value == AppLockState.OPEN,
+                        onAutoShowConsumed = { _autoShowNotifications.value = false },
+                        onOpenAlertKinds = { navigator(navController).openAlertKinds() }
                     )
                 },
             )
         }
-
-        // Modal bolus progress overlay — shown above everything for standard bolus
-        bolusState?.let { state ->
-            if (!state.isSMB) {
-                val pumpStatus = pumpStatusBanner?.text ?: ""
-                val queueStatus = pumpQueueStatus
-                PumpActivityDialog(
-                    bolusState = state,
-                    pumpStatus = pumpStatus,
-                    queueStatus = queueStatus,
-                    isModal = true,
-                    onStop = {
-                        if (config.AAPSCLIENT) {
-                            clientControlActionDispatcher.stopBolus()
-                            bolusProgressData.stopPressed()
-                        } else {
-                            commandQueue.cancelAllBoluses(null)
-                        }
-                    },
-                    // Only reachable via the stalled-state Dismiss button (client/follower): hides the
-                    // local mirror dialog. Delivery belongs to the master — this does not touch the pump.
-                    onDismiss = { bolusProgressData.clear() }
-                )
-            }
-        }
     }
 
-    private val pluginScreenDefsCache: List<PreferenceSubScreenDef> by lazy {
-        activePlugin.getPluginsList().mapNotNull { it.getPreferenceScreenContent() as? PreferenceSubScreenDef }
-    }
-
-    private fun findScreenDef(key: String): PreferenceSubScreenDef? {
-        // Check built-in screens from BuiltInSearchables (including nested subscreens)
-        builtInSearchables.getSearchableItems().forEach { item ->
-            if (item is SearchableItem.Category) {
-                if (item.screenDef.key == key) return item.screenDef
-                val nested = findNestedScreen(item.screenDef, key)
-                if (nested != null) return nested
-            }
-        }
-        // Check plugin screens (including nested subscreens) — cached to avoid walking all plugins on every lookup
-        for (content in pluginScreenDefsCache) {
-            if (content.key == key) return content
-            val nested = findNestedScreen(content, key)
-            if (nested != null) return nested
-        }
-        return null
-    }
-
-    private fun findNestedScreen(
-        screen: PreferenceSubScreenDef,
-        key: String
-    ): PreferenceSubScreenDef? {
-        for (item in screen.items) {
-            if (item is PreferenceSubScreenDef) {
-                if (item.key == key) return item
-                val nested = findNestedScreen(item, key)
-                if (nested != null) return nested
-            }
-        }
-        return null
-    }
 
     private var isProtectionCheckActive = false
+
+    /** Starts covered, so nothing is readable in the frames before the first check. */
+    private val appLock = mutableStateOf(AppLockState.CHECKING)
 
     private fun refreshOnResume() {
         manageViewModel.refreshState()
         permissionsViewModel.refresh()
-        if (notificationManager.notifications.value.any { it.level.priority <= NotificationLevel.IMPORTANT.priority }) {
+        if (notificationManager.notifications.value.any { it.opensList }) {
             _autoShowNotifications.value = true
         }
         if (!isProtectionCheckActive) {
             isProtectionCheckActive = true
+            // Covered before asking, or the app is readable behind the prompt
+            appLock.value = AppLockState.CHECKING
             protectionCheck.requestProtection(ProtectionCheck.Protection.APPLICATION) { result ->
                 isProtectionCheckActive = false
-                if (result != ProtectionResult.GRANTED) {
-                    mainViewModel.setShowAuthFailedDialog(true)
-                }
+                appLock.value = if (result == ProtectionResult.GRANTED) AppLockState.OPEN else AppLockState.REFUSED
             }
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        // A background alarm the user has not answered: nothing in this screen can stop it, so show
+        // its alarm screen again (#5338). In onStart and not in onResume: the alarm screen is
+        // translucent, so leaving it with Back resumes this activity without starting it, and the
+        // alarm screen does not come straight back.
+        alertPlatform.unansweredAlarmIntent()?.let { startActivity(it) }
     }
 
     override fun onResume() {
@@ -636,11 +638,23 @@ class ComposeMainActivity : MetroAppCompatActivity() {
         permissionsViewModel.refresh()
     }
 
-    override fun attachBaseContext(newBase: Context) {
-        super.attachBaseContext(LocaleHelper.wrap(newBase))
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putString(STATE_LANGUAGE, resources.configuration.locales.toLanguageTags())
+    }
+
+    private companion object {
+
+        /** The language this screen was shown in, to notice a recreate in another one (see onCreate). */
+        const val STATE_LANGUAGE = "appLanguage"
     }
 
     override fun onDestroy() {
+        // A recreate keeps the view models, so after a language change they still showed the texts
+        // they had built in the old language ("Buclă închisă" on a Czech screen), and after an import
+        // the values from before it. A restart rebuilds them too, as iOS and the desktop do. Cleared
+        // here, while Android hands this store to the next activity, so that one starts with none.
+        if (rebuildingForRestart) viewModelStore.clear()
         disposable.clear()
         accessTree = null
         requestMultiplePermissions = null
@@ -653,9 +667,14 @@ class ComposeMainActivity : MetroAppCompatActivity() {
         lifecycleScope.launch {
             preferences.observe(BooleanKey.OverviewKeepScreenOn).collect { setupWakeLock() }
         }
-        // Language change requires full restart to reload resources
+        // A rebuild asked for by code that cannot reach this activity: `MainApp` once Android has applied a
+        // new language, an import applying its settings. Android answers it by recreating; the view models
+        // go too, see onDestroy.
         lifecycleScope.launch {
-            preferences.observe(StringKey.GeneralLanguage).drop(1).collect { recreate() }
+            uiRestart.signal.drop(1).collect {
+                rebuildingForRestart = true
+                recreate()
+            }
         }
     }
 
@@ -681,8 +700,7 @@ class ComposeMainActivity : MetroAppCompatActivity() {
         activePlugin = activePlugin,
         protectionCheck = protectionCheck,
         configBuilder = configBuilder,
-        dexcomBoyda = dexcomBoyda,
-        onOpenCgmApp = { packageName -> openCgmApp(packageName) },
+        onOpenCgmApp = { packages -> openCgmApp(packages) },
         onExit = { finish() },
         onRequestDirectoryAccess = {
             try {
@@ -690,7 +708,13 @@ class ComposeMainActivity : MetroAppCompatActivity() {
             } catch (_: Exception) {
             }
         },
-        onOpenUrl = { url -> startActivity(Intent(Intent.ACTION_VIEW, url.toUri())) }
+        onOpenUrl = { url ->
+            // No usable browser (none installed, or blocked by Family Link): do nothing rather than crash
+            try {
+                startActivity(Intent(Intent.ACTION_VIEW, url.toUri()))
+            } catch (_: ActivityNotFoundException) {
+            }
+        }
     )
 
     private fun handleNavigationRequest(request: NavigationRequest, navController: NavController) {
@@ -709,13 +733,18 @@ class ComposeMainActivity : MetroAppCompatActivity() {
         navigator(navController).handleSearchResultClick(entry)
     }
 
-    private fun openCgmApp(packageName: String) {
+    /** Opens the first of [packages] that is installed: one app, also when the user has two of them. */
+    private fun openCgmApp(packages: List<String>) {
+        val intent = packages.firstNotNullOfOrNull { packageManager.getLaunchIntentForPackage(it) }
+        if (intent == null) {
+            aapsLogger.debug("No CGM app installed of $packages")
+            return
+        }
         try {
-            val intent = packageManager.getLaunchIntentForPackage(packageName) ?: throw ActivityNotFoundException()
             intent.addCategory(Intent.CATEGORY_LAUNCHER)
             startActivity(intent)
         } catch (_: ActivityNotFoundException) {
-            aapsLogger.debug("Error opening CGM app: $packageName")
+            aapsLogger.debug("Error opening CGM app: ${intent.`package`}")
         }
     }
 

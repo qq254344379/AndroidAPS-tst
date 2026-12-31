@@ -12,6 +12,7 @@ import app.aaps.core.data.ue.ValueWithUnit
 import app.aaps.core.interfaces.calibration.AddEntryResult
 import app.aaps.core.interfaces.calibration.Calibration
 import app.aaps.core.interfaces.calibration.CalibrationContext
+import app.aaps.core.interfaces.configuration.Config
 import app.aaps.core.interfaces.db.PersistenceLayer
 import app.aaps.core.interfaces.db.observeChanges
 import app.aaps.core.interfaces.iob.GlucoseStatusProvider
@@ -20,12 +21,15 @@ import app.aaps.core.interfaces.logging.LTag
 import app.aaps.core.interfaces.notifications.NotificationAction
 import app.aaps.core.interfaces.notifications.NotificationId
 import app.aaps.core.interfaces.notifications.NotificationManager
+import app.aaps.core.interfaces.plugin.ActivePlugin
+import app.aaps.core.interfaces.plugin.EnforcedState
 import app.aaps.core.interfaces.plugin.PluginBase
 import app.aaps.core.interfaces.plugin.PluginDescription
-import app.aaps.core.interfaces.profile.ProfileUtil
 import app.aaps.core.interfaces.resources.TextResolver
 import app.aaps.core.interfaces.rx.bus.RxBus
 import app.aaps.core.interfaces.rx.events.EventCalibrationChanged
+import app.aaps.core.interfaces.source.CalibrationMode
+import app.aaps.core.interfaces.source.activeBgSourceOrNull
 import app.aaps.core.interfaces.utils.DateUtil
 import app.aaps.core.ui.compose.icons.IcCalibration
 import app.aaps.plugins.calibration.compose.CalibrationComposeContent
@@ -54,19 +58,23 @@ class LinearCalibrationPlugin(
     override val rh: TextResolver,
     private val dateUtil: DateUtil,
     private val persistenceLayer: PersistenceLayer,
-    private val notificationManager: NotificationManager,
+    notificationManager: NotificationManager,
     private val glucoseStatusProvider: GlucoseStatusProvider,
     private val rxBus: RxBus,
-    private val profileUtil: ProfileUtil
+    private val config: Config,
+    activePlugin: ActivePlugin
 ) : PluginBase(
     PluginDescription()
         .mainType(PluginType.CALIBRATION)
         .icon(IcCalibration)
         .pluginName(CalibrationStrings.linear_calibration_name)
-        .shortName(CalibrationStrings.calibration_shortname)
         .description(CalibrationStrings.description_linear_calibration)
-        .composeContent { CalibrationComposeContent(persistenceLayer, profileUtil, aapsLogger, dateUtil) },
-    aapsLogger, rh
+        .composeContent { CalibrationComposeContent() }
+        // Off unless the BG source leaves calibration to AAPS: a source that takes calibrations (a CGM driver, xDrip)
+        // or a sensor calibrated in its own app sends values that are calibrated already, and a fit on top would
+        // correct them twice. Reads the BG source, which never reads this plugin.
+        .enforce(EnforcedState.Disabled) { (activePlugin.activeBgSourceOrNull()?.calibrationMode ?: CalibrationMode.AAPS) != CalibrationMode.AAPS },
+    aapsLogger, rh, notificationManager
 ), Calibration {
 
     private var scope: CoroutineScope? = null
@@ -102,6 +110,13 @@ class LinearCalibrationPlugin(
         context: CalibrationContext
     ): MutableList<InMemoryGlucoseValue> {
         if (data.isEmpty()) return data
+        // The rule above is applied when the plugins are elected, but some sources learn their mode later: the
+        // notification reader at its first reading, a source whose vendor app is installed or removed. Checked here
+        // too, so an election made before that never fits values that are calibrated already.
+        if (enforcedState() == EnforcedState.Disabled) {
+            aapsLogger.debug(LTag.GLUCOSE) { "LinearCalibration: the BG source calibrates its sensor itself, identity" }
+            return data
+        }
 
         val now = dateUtil.now()
         val sessionStart = context.sensorSessionStart
@@ -172,12 +187,12 @@ class LinearCalibrationPlugin(
             }
             if (abs(delta) > effectiveThreshold) return AddEntryResult.Rejected.DeltaTooHigh(delta, effectiveThreshold)
         }
-        persistenceLayer.getBgReadingsDataFromTimeToTime(
+        val readings = persistenceLayer.getBgReadingsDataFromTimeToTime(
             start = timestamp - PAIR_LOOKBACK_MS,
             end = timestamp,
             ascending = false
-        ).firstOrNull() ?: return AddEntryResult.Rejected.NoSensorPair
-        return AddEntryResult.Accepted
+        )
+        return if (readings.isEmpty()) AddEntryResult.Rejected.NoSensorPair else AddEntryResult.Accepted
     }
 
     override suspend fun addEntry(bgMgdl: Double, timestamp: Long): AddEntryResult {
@@ -200,6 +215,9 @@ class LinearCalibrationPlugin(
     }
 
     private suspend fun detectAndNotifyGap(data: List<InMemoryGlucoseValue>, sessionStart: Long?) {
+        // Only the master asks. Its button writes a sensor change, and on a client that would stay on the client.
+        // The master sees the same gap and posts the same notice. A client also sees gaps when its sync is late.
+        if (config.AAPSCLIENT) return
         val gapThresholdMs = T.mins(GAP_THRESHOLD_MIN).msecs()
         var gapTime: Long? = null
         for (i in 0 until data.size - 1) {

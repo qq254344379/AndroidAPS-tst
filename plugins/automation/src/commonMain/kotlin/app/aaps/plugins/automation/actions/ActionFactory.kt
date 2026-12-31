@@ -3,6 +3,7 @@ package app.aaps.plugins.automation.actions
 import app.aaps.core.interfaces.alerts.ReminderScheduler
 import app.aaps.core.interfaces.autotune.Autotune
 import app.aaps.core.interfaces.configuration.Config
+import app.aaps.core.interfaces.configuration.ConfigBuilder
 import app.aaps.core.interfaces.db.PersistenceLayer
 import app.aaps.core.interfaces.iob.GlucoseStatusProvider
 import app.aaps.core.interfaces.logging.AAPSLogger
@@ -35,7 +36,8 @@ import kotlinx.serialization.json.JsonObject
  * difference is that it is now visible, and each action's constructor states its own needs.
  */
 @SingleIn(AppScope::class)
-class ActionFactory @Inject constructor(
+@Inject
+class ActionFactory(
     private val triggerDeps: TriggerDeps,
     private val aapsLogger: AAPSLogger,
     private val rh: TextResolver,
@@ -57,15 +59,16 @@ class ActionFactory @Inject constructor(
     private val smsCommunicator: SmsCommunicator,
     private val autotunePlugin: Autotune,
     private val importExportPrefs: ImportExportPrefs,
-    private val exportPasswordDataStore: ExportPasswordDataStore
+    private val exportPasswordDataStore: ExportPasswordDataStore,
+    private val configBuilder: ConfigBuilder
 ) {
 
     /** A new, empty instance of every action type, for the "choose an action" list. */
     fun allActions(): List<Action> = listOf(
         actionAlarm(), actionCarePortalEvent(), actionDisableScene(), actionEnableScene(),
         actionNotification(), actionProfileSwitch(), actionProfileSwitchPercent(), actionRunAutotune(),
-        actionRunScene(), actionSendSMS(), actionSettingsExport(), actionSMBChange(),
-        actionStartTempTarget(), actionStopProcessing(), actionStopTempTarget()
+        actionRunScene(), actionSendSMS(), actionSettingsExport(), actionSMBChange(), actionSmoothingChange(),
+        actionStartTempTarget(), actionStopProcessing(), actionStopScene(), actionStopTempTarget()
     )
 
     fun actionAlarm() = ActionAlarm(aapsLogger, rh, pumpEnactResultProvider, rxBus, dateUtil, reminderScheduler, config)
@@ -75,8 +78,8 @@ class ActionFactory @Inject constructor(
     fun actionDummy() = ActionDummy(aapsLogger, rh, pumpEnactResultProvider)
     fun actionEnableScene() = ActionEnableScene(aapsLogger, rh, pumpEnactResultProvider, sceneApi, sceneIconResolver)
     fun actionNotification() = ActionNotification(aapsLogger, rh, pumpEnactResultProvider, rxBus, notificationManager, persistenceLayer, dateUtil)
-    fun actionProfileSwitch() = ActionProfileSwitch(aapsLogger, rh, pumpEnactResultProvider, profileRepository, profileFunction, dateUtil)
-    fun actionProfileSwitchPercent() = ActionProfileSwitchPercent(aapsLogger, rh, pumpEnactResultProvider, profileFunction, triggerDeps)
+    fun actionProfileSwitch() = ActionProfileSwitch(aapsLogger, rh, pumpEnactResultProvider, profileRepository, profileFunction, dateUtil, triggerDeps, sceneApi)
+    fun actionProfileSwitchPercent() = ActionProfileSwitchPercent(aapsLogger, rh, pumpEnactResultProvider, profileFunction, triggerDeps, sceneApi)
     fun actionRunAutotune() = ActionRunAutotune(aapsLogger, rh, pumpEnactResultProvider, rh, autotunePlugin, profileFunction, activePlugin, preferences)
     fun actionRunScene() = ActionRunScene(aapsLogger, rh, pumpEnactResultProvider, sceneApi, sceneIconResolver, triggerDeps)
     fun actionSendSMS() = ActionSendSMS(aapsLogger, rh, pumpEnactResultProvider, smsCommunicator)
@@ -87,9 +90,11 @@ class ActionFactory @Inject constructor(
         )
 
     fun actionSMBChange() = ActionSMBChange(aapsLogger, rh, pumpEnactResultProvider, dateUtil, preferences)
-    fun actionStartTempTarget() = ActionStartTempTarget(aapsLogger, rh, pumpEnactResultProvider, activePlugin, persistenceLayer, profileFunction, dateUtil, profileUtil, triggerDeps)
+    fun actionSmoothingChange() = ActionSmoothingChange(aapsLogger, rh, pumpEnactResultProvider, activePlugin, configBuilder, triggerDeps)
+    fun actionStartTempTarget() = ActionStartTempTarget(aapsLogger, rh, pumpEnactResultProvider, activePlugin, persistenceLayer, profileFunction, dateUtil, profileUtil, triggerDeps, sceneApi)
     fun actionStopProcessing() = ActionStopProcessing(aapsLogger, rh, pumpEnactResultProvider)
-    fun actionStopTempTarget() = ActionStopTempTarget(aapsLogger, rh, pumpEnactResultProvider, persistenceLayer, dateUtil)
+    fun actionStopScene() = ActionStopScene(aapsLogger, rh, pumpEnactResultProvider, sceneApi, sceneIconResolver, triggerDeps)
+    fun actionStopTempTarget() = ActionStopTempTarget(aapsLogger, rh, pumpEnactResultProvider, persistenceLayer, dateUtil, triggerDeps, sceneApi)
 
     /**
      * A new, empty action of the given type. The name may be plain or fully qualified, because that is
@@ -104,6 +109,7 @@ class ActionFactory @Inject constructor(
             ActionDummy::class.simpleName                -> actionDummy()
             ActionEnableScene::class.simpleName          -> actionEnableScene()
             ActionSMBChange::class.simpleName            -> actionSMBChange()
+            ActionSmoothingChange::class.simpleName      -> actionSmoothingChange()
             ActionNotification::class.simpleName         -> actionNotification()
             ActionProfileSwitch::class.simpleName        -> actionProfileSwitch()
             ActionProfileSwitchPercent::class.simpleName -> actionProfileSwitchPercent()
@@ -112,6 +118,7 @@ class ActionFactory @Inject constructor(
             ActionSendSMS::class.simpleName              -> actionSendSMS()
             ActionStartTempTarget::class.simpleName      -> actionStartTempTarget()
             ActionStopProcessing::class.simpleName       -> actionStopProcessing()
+            ActionStopScene::class.simpleName            -> actionStopScene()
             ActionStopTempTarget::class.simpleName       -> actionStopTempTarget()
             else                                             -> null
         }

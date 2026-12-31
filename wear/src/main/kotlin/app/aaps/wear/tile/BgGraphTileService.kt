@@ -35,9 +35,6 @@ import app.aaps.wear.interaction.utils.DisplayFormat
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
 import dev.zacsweers.metro.Inject
-import java.io.ByteArrayOutputStream
-import java.util.concurrent.atomic.AtomicLong
-import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -47,6 +44,9 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.guava.future
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import java.io.ByteArrayOutputStream
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 class BgGraphTileService : TileService() {
 
@@ -83,7 +83,11 @@ class BgGraphTileService : TileService() {
                 .collect { data ->
                     renderAndCache(data)
                     resourceVersion.set(System.currentTimeMillis())
-                    getUpdater(this@BgGraphTileService)
+                    // The app's context, not this service: the updater binds to the system with the context
+                    // it gets. Bound through the service, the binding went when the system ended the service
+                    // just after the request. The updater then unbound a binding that was gone, and the
+                    // "Service not registered" it threw ended the whole wear app.
+                    getUpdater(applicationContext)
                         .requestUpdate(BgGraphTileService::class.java)
                 }
         }
@@ -210,7 +214,7 @@ class BgGraphTileService : TileService() {
                 canvas = composeCanvas,
                 size = Size(widthPx.toFloat(), graphHeightPx.toFloat())
             ) {
-                renderBgGraph(data, sp.getString("tile_bg_graph_hours", "3").toIntOrNull() ?: 3)
+                renderBgGraph(data, sp.getString("tile_bg_graph_hours", "3").toIntOrNull() ?: 3, minutesText = { getString(R.string.action_minutes_format, it) })
             }
         }
 

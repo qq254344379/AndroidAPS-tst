@@ -1,5 +1,6 @@
 package app.aaps.implementation.notifications
 
+import app.aaps.core.interfaces.alerts.AlertCard
 import app.aaps.core.interfaces.concurrent.AapsLock
 import app.aaps.core.interfaces.concurrent.withLock
 import app.aaps.core.interfaces.logging.AAPSLogger
@@ -13,8 +14,11 @@ import app.aaps.core.interfaces.notifications.NotificationLevel
 import app.aaps.core.interfaces.notifications.NotificationManager
 import app.aaps.core.interfaces.notifications.SystemNotificationPlatform
 import app.aaps.core.interfaces.resources.TextResolver
-import app.aaps.core.ui.CoreUiStrings
+import app.aaps.core.interfaces.rx.bus.RxBus
+import app.aaps.core.interfaces.rx.events.EventMobileToWear
+import app.aaps.core.interfaces.rx.weardata.EventData
 import app.aaps.core.keys.interfaces.TextRef
+import app.aaps.core.ui.CoreUiStrings
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -29,7 +33,8 @@ import kotlin.time.Duration.Companion.minutes
  *
  * This is the half of notification handling that is the same everywhere: which notifications are
  * live, which replaces which, when they expire, and which alarm owns the sound. The system tray and
- * the audio are reached through [SystemNotificationPlatform].
+ * the audio are reached through [SystemNotificationPlatform]. The watch is told which alarm sounds
+ * ([EventData.AlarmRinging]) and when it stops, so it can tell why the phone makes a sound.
  *
  * Both platforms use this now. `NotificationManagerImpl` is gone: Android keeps its channel,
  * receiver and `NotificationCompat` code in `AndroidSystemNotificationPlatform`, and iOS in
@@ -39,6 +44,7 @@ class CommonNotificationManager(
     private val aapsLogger: AAPSLogger,
     private val rh: TextResolver,
     private val platform: SystemNotificationPlatform,
+    private val rxBus: RxBus,
     scope: CoroutineScope
 ) : NotificationManager {
 
@@ -100,12 +106,21 @@ class CommonNotificationManager(
         validTo: Long,
         sound: AlarmSound?,
         actions: List<NotificationAction>,
-        validityCheck: (() -> Boolean)?
+        validityCheck: (() -> Boolean)?,
+        alarmTitle: String?,
+        alertCard: AlertCard?,
+        tellWatch: Boolean,
+        breakThroughDnd: Boolean,
+        ringtoneUri: String?,
+        systemText: String?,
+        vibrateOnly: Boolean
     ): NotificationHandle =
         postInternal(
             id = id, text = text, level = level,
             date = date, validTo = validTo,
-            sound = sound, actions = actions, validityCheck = validityCheck
+            sound = sound, actions = actions, validityCheck = validityCheck,
+            alarmTitle = alarmTitle, alertCard = alertCard, tellWatch = tellWatch, breakThroughDnd = breakThroughDnd,
+            ringtoneUri = ringtoneUri, systemText = systemText, vibrateOnly = vibrateOnly
         )
 
     override fun post(
@@ -134,7 +149,14 @@ class CommonNotificationManager(
         validTo: Long,
         sound: AlarmSound?,
         actions: List<NotificationAction>,
-        validityCheck: (() -> Boolean)?
+        validityCheck: (() -> Boolean)?,
+        alarmTitle: String? = null,
+        alertCard: AlertCard? = null,
+        tellWatch: Boolean = true,
+        breakThroughDnd: Boolean = false,
+        ringtoneUri: String? = null,
+        systemText: String? = null,
+        vibrateOnly: Boolean = false
     ): NotificationHandle = lock.withLock {
         // Clean up expired notifications piggyback on writes.
         removeExpired()
@@ -159,7 +181,14 @@ class CommonNotificationManager(
             validTo = validTo,
             sound = sound,
             actions = actions,
-            validityCheck = validityCheck
+            validityCheck = validityCheck,
+            alarmTitle = alarmTitle,
+            alertCard = alertCard,
+            tellWatch = tellWatch,
+            breakThroughDnd = breakThroughDnd,
+            ringtoneUri = ringtoneUri,
+            systemText = systemText,
+            vibrateOnly = vibrateOnly
         )
         current.add(notification)
         current.sortBy { it.level.priority }
@@ -168,7 +197,10 @@ class CommonNotificationManager(
         // The platform gets the whole notification and decides what, if anything, to show.
         platform.show(
             notification = notification,
-            title = rh.gs(if (level == NotificationLevel.URGENT) CoreUiStrings.urgent_alarm else CoreUiStrings.info)
+            // An alarm that brought its own title is announced with it; everything else is named by its level, as
+            // before. Without this a bolus error reached the tray titled only "Urgent alarm".
+            title = notification.alarmTitle
+                ?: rh.gs(if (level == NotificationLevel.URGENT) CoreUiStrings.urgent_alarm else CoreUiStrings.info)
         )
         refreshAlarmSound()
 
@@ -192,7 +224,7 @@ class CommonNotificationManager(
      */
     override fun muteAllAlarms() = lock.withLock {
         val current = _notifications.value
-        val audible = current.filter { it.level == NotificationLevel.URGENT && it.sound != null }
+        val audible = current.filter { it.rings }
         if (audible.isNotEmpty()) {
             audible.forEach { cancelSystemNotification(it) }
             _notifications.value = current - audible.toSet()
@@ -201,6 +233,9 @@ class CommonNotificationManager(
         platform.cancelAll()
         aapsLogger.debug(LTag.NOTIFICATION, "Muted all alarms")
     }
+
+    // A key in the list now is this run's own, also one posted while the platform still looks: it stays.
+    override fun clearLeftovers() = platform.clearLeftovers { key -> _notifications.value.any { it.instanceKey == key } }
 
     /** Caller must hold [lock]. */
     private fun removeMatching(logLine: String, predicate: (AapsNotification) -> Boolean) {
@@ -234,26 +269,44 @@ class CommonNotificationManager(
     /**
      * Re-evaluate which alarm owns the sound.
      *
-     * The newest active URGENT notification carrying a sound owns it. Replacing a single "currently
-     * sounding" slot is what makes concurrent alarms hand off correctly: dismissing the audible one
-     * promotes the next remaining one instead of going silent.
+     * [soundingCard] says which one. Replacing a single "currently sounding" slot is what makes concurrent
+     * alarms hand off correctly: dismissing the audible one promotes the next remaining one instead of
+     * going silent.
+     *
+     * The watch follows the same slot: it is told of the alarm that takes the sound, with the buttons it has, and of
+     * silence. A card that is not an alert has only Silence there, which takes the card away.
      *
      * Caller must hold [lock].
      */
     private fun refreshAlarmSound() {
-        val top = _notifications.value
-            .filter { it.level == NotificationLevel.URGENT && it.sound != null }
-            .maxByOrNull { it.date }
+        val top = _notifications.value.soundingCard()
         when {
             top == null                    ->
                 if (soundingKey != null) {
                     soundingKey = null
                     platform.setAudibleAlarm(null, null)
+                    rxBus.send(EventMobileToWear(EventData.AlarmStopped(now())))
                 }
 
             top.instanceKey != soundingKey -> {
                 soundingKey = top.instanceKey
-                platform.setAudibleAlarm(top.instanceKey, top.sound)
+                platform.setAudibleAlarm(top.instanceKey, top.sound, top.breakThroughDnd, top.ringtoneUri, top.vibrateOnly)
+                // Not for an alarm the watch rings by itself: the "time to eat" timer would otherwise show twice.
+                if (top.tellWatch) rxBus.send(
+                    EventMobileToWear(
+                        EventData.AlarmRinging(
+                            now(),
+                            title = top.alarmTitle ?: rh.gs(CoreUiStrings.urgent_alarm),
+                            status = top.systemBody,
+                            canMute = top.alertCard?.answers?.silenceMinutes.orEmpty().isNotEmpty(),
+                            vibrateOnly = top.vibrateOnly,
+                            dismiss = top.alertCard?.answers?.dismiss == true,
+                            silenceMinutes = top.alertCard?.answers?.silenceMinutes.orEmpty(),
+                            source = top.alertCard?.source,
+                            key = top.alertCard?.key
+                        )
+                    )
+                )
             }
             // else: already playing the top alarm - leave the ramp running.
         }

@@ -26,7 +26,6 @@ import app.aaps.plugins.aps.autotune.data.ATProfile
 import app.aaps.plugins.aps.autotune.data.PreppedGlucose
 import app.aaps.shared.tests.TestBaseWithProfile
 import com.google.common.truth.Truth.assertThat
-import kotlinx.datetime.offsetAt
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.jupiter.api.BeforeEach
@@ -36,6 +35,7 @@ import org.mockito.kotlin.whenever
 import java.io.File
 import java.util.TimeZone
 import kotlin.time.Instant
+import kotlinx.datetime.TimeZoneContext
 import kotlinx.datetime.TimeZone as KtTimeZone
 
 class AutotunePrepTest : TestBaseWithProfile() {
@@ -64,7 +64,7 @@ class AutotunePrepTest : TestBaseWithProfile() {
         val inputProfileJson = File("src/androidHostTest/res/autotune/test1/profile.pump.json").readText()
         val inputProfile = atProfileFromOapsJson(JSONObject(inputProfileJson), dateUtil)!!
         val prepJson = File("src/androidHostTest/res/autotune/test1/autotune.2022-05-21.json").readText()
-        val oapsPreppedGlucose = PreppedGlucose(JSONObject(prepJson), dateUtil) //prep data calculated by OpenAPS autotune
+        val oapsPreppedGlucose = PreppedGlucose(parseJsonObject(prepJson), dateUtil) //prep data calculated by OpenAPS autotune
         val oapsEntriesJson = File("src/androidHostTest/res/autotune/test1/aaps-entries.2022-05-21.json").readText()
         autotuneIob.glucose = buildGlucose(JSONArray(oapsEntriesJson))
         val oapsTreatmentsJson = File("src/androidHostTest/res/autotune/test1/aaps-treatments.2022-05-21.json").readText()
@@ -97,7 +97,7 @@ class AutotunePrepTest : TestBaseWithProfile() {
         val inputProfileJson = File("src/androidHostTest/res/autotune/test2/profile.pump.json").readText()
         val inputProfile = atProfileFromOapsJson(JSONObject(inputProfileJson), dateUtil)!!
         val prepJson = File("src/androidHostTest/res/autotune/test2/autotune.2022-05-21.json").readText()
-        val oapsPreppedGlucose = PreppedGlucose(JSONObject(prepJson), dateUtil) //prep data calculated by OpenAPS autotune
+        val oapsPreppedGlucose = PreppedGlucose(parseJsonObject(prepJson), dateUtil) //prep data calculated by OpenAPS autotune
         val oapsEntriesJson = File("src/androidHostTest/res/autotune/test2/aaps-entries.2022-05-21.json").readText()
         autotuneIob.glucose = buildGlucose(JSONArray(oapsEntriesJson))
         val oapsTreatmentsJson = File("src/androidHostTest/res/autotune/test2/aaps-treatments.2022-05-21.json").readText()
@@ -130,7 +130,7 @@ class AutotunePrepTest : TestBaseWithProfile() {
         val inputProfileJson = File("src/androidHostTest/res/autotune/test3/profile.pump.json").readText()
         val inputProfile = atProfileFromOapsJson(JSONObject(inputProfileJson), dateUtil)!!
         val prepJson = File("src/androidHostTest/res/autotune/test3/autotune.2022-05-21.json").readText()
-        val oapsPreppedGlucose = PreppedGlucose(JSONObject(prepJson), dateUtil) //prep data calculated by OpenAPS autotune
+        val oapsPreppedGlucose = PreppedGlucose(parseJsonObject(prepJson), dateUtil) //prep data calculated by OpenAPS autotune
         val oapsEntriesJson = File("src/androidHostTest/res/autotune/test3/aaps-entries.2022-05-21.json").readText()
         autotuneIob.glucose = buildGlucose(JSONArray(oapsEntriesJson))
         val oapsTreatmentsJson = File("src/androidHostTest/res/autotune/test3/aaps-treatments.2022-05-21.json").readText()
@@ -168,7 +168,7 @@ class AutotunePrepTest : TestBaseWithProfile() {
             val dia = JsonHelper.safeGetDoubleAllowNull(jsonObject, "dia") ?: return null
             val peak = JsonHelper.safeGetIntAllowNull(jsonObject, "insulinPeakTime") ?: return null
             val iCfg = ICfg("insulin", peak, dia, 1.0)
-            val zone = runCatching { KtTimeZone.of(JsonHelper.safeGetString(jsonObject, "timezone", "UTC")) }.getOrDefault(KtTimeZone.UTC)
+            val zone = runCatching { TimeZoneContext.System.get(JsonHelper.safeGetString(jsonObject, "timezone", "UTC")) }.getOrDefault(KtTimeZone.UTC)
             val isfJson = jsonObject.getJSONObject("isfProfile")
             val isfBlocks = ArrayList<Block>(1).also {
                 val isfJsonArray = isfJson.getJSONArray("sensitivities")

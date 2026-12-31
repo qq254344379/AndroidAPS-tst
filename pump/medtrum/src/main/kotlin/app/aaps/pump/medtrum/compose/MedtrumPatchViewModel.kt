@@ -6,22 +6,28 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import app.aaps.core.data.model.ICfg
 import app.aaps.core.data.model.TE
+import app.aaps.core.data.model.labelOfInsulin
 import app.aaps.core.data.time.T
-import app.aaps.core.data.ue.Action
 import app.aaps.core.data.ue.Sources
-import app.aaps.core.data.ue.ValueWithUnit
 import app.aaps.core.interfaces.db.PersistenceLayer
 import app.aaps.core.interfaces.insulin.InsulinManager
 import app.aaps.core.interfaces.logging.AAPSLogger
 import app.aaps.core.interfaces.logging.LTag
 import app.aaps.core.interfaces.profile.ProfileFunction
 import app.aaps.core.interfaces.profile.ProfileRepository
+import app.aaps.core.interfaces.pump.ble.BleCentral
 import app.aaps.core.interfaces.pump.ble.ScannedDevice
 import app.aaps.core.interfaces.queue.CommandQueue
+import app.aaps.core.interfaces.resources.ResourceHelper
+import app.aaps.core.interfaces.rx.bus.RxBus
+import app.aaps.core.interfaces.rx.events.EventProfileChangeRequested
 import app.aaps.core.keys.BooleanKey
 import app.aaps.core.keys.IntKey
 import app.aaps.core.keys.interfaces.Preferences
 import app.aaps.core.ui.compose.pump.ProfileGateStepHost
+import app.aaps.core.ui.compose.pump.WizardScan
+import app.aaps.core.ui.compose.pump.activateProfileFromGate
+import app.aaps.core.ui.compose.pump.switchToWizardInsulin
 import app.aaps.core.ui.compose.siteRotation.BodyType
 import app.aaps.core.ui.compose.siteRotation.SiteLocationStepHost
 import app.aaps.pump.medtrum.MedtrumPlugin
@@ -36,6 +42,7 @@ import app.aaps.pump.medtrum.keys.MedtrumStringNonKey
 import app.aaps.pump.medtrum.services.MedtrumService
 import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.ContributesIntoMap
+import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.binding
 import dev.zacsweers.metrox.viewmodel.ViewModelKey
 import kotlinx.coroutines.CoroutineScope
@@ -50,12 +57,10 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-import dev.zacsweers.metro.Inject
 import app.aaps.core.ui.R as CoreUiR
 
 sealed class PatchEvent {
     data object Finish : PatchEvent()
-    data class ShowError(val message: String) : PatchEvent()
 }
 
 enum class WizardPage {
@@ -69,7 +74,8 @@ enum class WizardPage {
 @ContributesIntoMap(AppScope::class, binding = binding<ViewModel>())
 @ViewModelKey
 @Stable
-class MedtrumPatchViewModel @Inject constructor(
+@Inject
+class MedtrumPatchViewModel(
     private val aapsLogger: AAPSLogger,
     private val medtrumPlugin: MedtrumPlugin,
     private val commandQueue: CommandQueue,
@@ -79,10 +85,23 @@ class MedtrumPatchViewModel @Inject constructor(
     private val profileRepository: ProfileRepository,
     private val preferences: Preferences,
     private val persistenceLayer: PersistenceLayer,
-    private val bleTransport: MedtrumBleTransport
+    private val bleTransport: MedtrumBleTransport,
+    private val rh: ResourceHelper,
+    private val rxBus: RxBus,
+    bleCentral: BleCentral
 ) : ViewModel(), SiteLocationStepHost, ProfileGateStepHost {
 
     private val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+
+    private val deviceScan = WizardScan(
+        scope = viewModelScope,
+        adapterState = bleCentral.adapterState,
+        onStart = ::beginDeviceScan,
+        onStop = ::endDeviceScan
+    )
+
+    /** The scan step's scan: whether it runs, and why it found nothing when it has ended */
+    val deviceScanState: StateFlow<WizardScan.State> = deviceScan.state
     val concentrationEnabled: Boolean
         get() = preferences.get(BooleanKey.GeneralInsulinConcentration)
     private val medtrumService: MedtrumService?
@@ -173,6 +192,15 @@ class MedtrumPatchViewModel @Inject constructor(
                     when (state) {
                         ConnectionState.CONNECTED                                 -> {
                             medtrumPump.lastConnection = System.currentTimeMillis()
+                            // The service sets CONNECTED only after the handshake. The retry limit below is for a
+                            // connect that fails, for example with a wrong session token. A link that worked and
+                            // dropped later starts a new count, or the wizard shows an error while the patch is
+                            // fine (#5776).
+                            connectRetryCounter = 0
+                            // The patch can report "primed" while a dropped link is set up again. moveStep then
+                            // refuses the move, and the prime screen does not ask again. Move now.
+                            if (_patchStep.value == PatchStep.PRIMING && _setupStep.value == SetupStep.PRIMED)
+                                moveStep(PatchStep.PRIME_COMPLETE)
                         }
 
                         ConnectionState.DISCONNECTED                              -> {
@@ -208,40 +236,8 @@ class MedtrumPatchViewModel @Inject constructor(
         scope.launch {
             medtrumPump.pumpStateFlow.collect { state ->
                 aapsLogger.debug(LTag.PUMP, "MedtrumPatchViewModel pumpStateFlow: $state")
-                if (patchStep.value != null) {
-                    when {
-                        state == MedtrumPumpState.NONE                                           -> {
-                            updateSetupStep(SetupStep.INITIAL)
-                        }
-
-                        state == MedtrumPumpState.IDLE && !medtrumPump.patchPrimed               -> {
-                            updateSetupStep(SetupStep.INITIAL)
-                        }
-
-                        state == MedtrumPumpState.FILLED && !medtrumPump.patchPrimed             -> {
-                            updateSetupStep(SetupStep.FILLED)
-                        }
-
-                        state == MedtrumPumpState.PRIMING                                        -> {
-                            updateSetupStep(SetupStep.PRIMING)
-                        }
-
-                        state == MedtrumPumpState.PRIMED || state == MedtrumPumpState.EJECTED    -> {
-                            updateSetupStep(SetupStep.PRIMED)
-                        }
-
-                        state == MedtrumPumpState.ACTIVE || state == MedtrumPumpState.ACTIVE_ALT -> {
-                            updateSetupStep(SetupStep.ACTIVATED)
-                        }
-
-                        state == MedtrumPumpState.STOPPED                                        -> {
-                            updateSetupStep(SetupStep.STOPPED)
-                        }
-
-                        else                                                                     -> {
-                            updateSetupStep(SetupStep.ERROR)
-                        }
-                    }
+                patchStep.value?.let { step ->
+                    updateSetupStep(setupStepFor(state, medtrumPump.patchPrimed, step))
                 }
             }
         }
@@ -439,8 +435,10 @@ class MedtrumPatchViewModel @Inject constructor(
 
     fun startActivate() {
         scope.launch {
-            if (medtrumService?.startActivate() == true) {
+            // The insulin switch is done at the insulin step, so the requested profile already has the chosen insulin
+            if (medtrumService?.startActivate(_selectedInsulin.value?.concentration) == true) {
                 aapsLogger.info(LTag.PUMP, "startActivate: success!")
+                requestProfileAfterActivation()
             } else {
                 aapsLogger.info(LTag.PUMP, "startActivate: failure!")
                 updateSetupStep(SetupStep.ERROR)
@@ -472,6 +470,25 @@ class MedtrumPatchViewModel @Inject constructor(
         }
     }
 
+    /** The retry found the patch activated: go to the last activation screen. */
+    fun completeRetriedActivation() {
+        forceMoveStep(PatchStep.ACTIVATE_COMPLETE)
+        requestProfileAfterActivation()
+    }
+
+    /**
+     * Ask AAPS to set the requested profile now that the patch is active.
+     *
+     * The insulin switch is done at the insulin step, before the patch is active. The command queue drops the
+     * profile write while the patch is not active. So the profile in use stays the old one, with the old
+     * concentration, until the next check of AAPS (up to some minutes). With another concentration, a bolus in
+     * that time would be wrong. The patch already has the new basal, so the write only makes the new profile
+     * the profile in use. If the profile in use is already the requested one, this does nothing.
+     */
+    private fun requestProfileAfterActivation() {
+        rxBus.send(EventProfileChangeRequested())
+    }
+
     fun retryActivationConnect() {
         scope.launch {
             if (medtrumService?.isConnected == false) {
@@ -488,7 +505,7 @@ class MedtrumPatchViewModel @Inject constructor(
         if (_availableInsulins.value.isNotEmpty()) return
         viewModelScope.launch {
             val insulins = insulinManager.insulins.map { it.deepClone() }
-            val activeLabel = profileFunction.getProfile()?.iCfg?.insulinLabel
+            val activeLabel = insulins.labelOfInsulin(profileFunction.getProfile()?.iCfg)
             val current = insulins.find { it.insulinLabel == activeLabel } ?: insulins.firstOrNull()
             _availableInsulins.value = insulins
             _selectedInsulin.value = current
@@ -523,27 +540,12 @@ class MedtrumPatchViewModel @Inject constructor(
         val store = profileRepository.profile.value ?: return
         val iCfg = insulinManager.insulins.firstOrNull() ?: return
         scope.launch {
-            val result = profileFunction.createProfileSwitch(
-                profileStore = store,
-                profileName = name,
-                durationInMinutes = 0,
-                percentage = 100,
-                timeShiftInHours = 0,
-                timestamp = System.currentTimeMillis(),
-                action = Action.PROFILE_SWITCH,
-                source = Sources.Medtrum,
-                note = null,
-                listValues = listOf(ValueWithUnit.SimpleString(name)),
-                iCfg = iCfg
-            )
-            if (result == null) {
-                aapsLogger.error(LTag.PUMP, "ProfileGate: createProfileSwitch failed for $name")
-                _events.tryEmit(PatchEvent.ShowError(name))
-            } else {
+            // A refused switch says why and keeps the gate on screen.
+            if (activateProfileFromGate(profileFunction, rh, rxBus, store, name, iCfg, Sources.Medtrum, System.currentTimeMillis())) {
                 val nextStep = if (medtrumPump.pumpSN == 0L) PatchStep.BLE_SCAN else PatchStep.PREPARE_PATCH
                 aapsLogger.info(LTag.PUMP, "ProfileGate: profile activated, advancing to $nextStep")
                 moveStep(nextStep)
-            }
+            } else aapsLogger.error(LTag.PUMP, "ProfileGate: createProfileSwitch failed for $name")
         }
     }
 
@@ -553,7 +555,11 @@ class MedtrumPatchViewModel @Inject constructor(
 
     // endregion
 
-    fun startDeviceScan() {
+    fun startDeviceScan() = deviceScan.start()
+
+    fun stopDeviceScan() = deviceScan.stop()
+
+    private fun beginDeviceScan() {
         _scannedDevices.value = emptyList()
         bleTransport.scanner.startScan()
         scanJob = viewModelScope.launch {
@@ -566,7 +572,7 @@ class MedtrumPatchViewModel @Inject constructor(
         }
     }
 
-    fun stopDeviceScan() {
+    private fun endDeviceScan() {
         bleTransport.scanner.stopScan()
         scanJob?.cancel()
         scanJob = null
@@ -653,16 +659,22 @@ class MedtrumPatchViewModel @Inject constructor(
         moveStep(PatchStep.COMPLETE)
     }
 
-    /** Execute profile switch if user selected a different insulin. Called after activation completes. */
-    fun executeInsulinProfileSwitch() {
-        val selected = _selectedInsulin.value ?: return
+    /**
+     * Go from the insulin step to the prime step. If the user chose another insulin, switch to it first.
+     * The patch is not active yet, so the driver keeps the new profile and sends it with the activation.
+     * If AAPS refuses the switch, the wizard stays on this step. The dialog tells the user why.
+     */
+    fun advanceFromInsulin() {
+        val selected = _selectedInsulin.value
         viewModelScope.launch {
             // Recompute from the currently active profile instead of trusting the cached value,
             // which is captured during initializePatchStep — before PROFILE_GATE selection has
             // produced an EffectiveProfileSwitch — and is not refreshed across activation sessions.
-            val activeLabel = profileFunction.getProfile()?.iCfg?.insulinLabel
-            if (selected.insulinLabel == activeLabel) return@launch
-            profileFunction.createProfileSwitchWithNewInsulin(selected, Sources.Medtrum)
+            val activeLabel = insulinManager.insulins.labelOfInsulin(profileFunction.getProfile()?.iCfg)
+            if (selected != null && selected.insulinLabel != activeLabel &&
+                !switchToWizardInsulin(profileFunction, rh, rxBus, selected, Sources.Medtrum)
+            ) return@launch
+            moveStep(PatchStep.PRIME)
         }
     }
 
@@ -804,5 +816,31 @@ class MedtrumPatchViewModel @Inject constructor(
 
     enum class SetupStep {
         INITIAL, FILLED, PRIMING, PRIMED, ACTIVATED, ERROR, START_DEACTIVATION, STOPPED
+    }
+
+    companion object {
+
+        /** The steps in which the wizard waits for the result of an activation. */
+        private val ACTIVATION_STEPS = listOf(PatchStep.ACTIVATE, PatchStep.RETRY_ACTIVATION_CONNECT)
+
+        /**
+         * The setup step for a state of the patch.
+         *
+         * During an activation, a patch that stopped delivery by itself (for example at its daily maximum) is
+         * activated. The wizard must then go on: it saves the site location.
+         * Before, such a state was an error, and the wizard closed.
+         */
+        internal fun setupStepFor(state: MedtrumPumpState, patchPrimed: Boolean, patchStep: PatchStep): SetupStep =
+            when {
+                state == MedtrumPumpState.NONE                                           -> SetupStep.INITIAL
+                state == MedtrumPumpState.IDLE && !patchPrimed                           -> SetupStep.INITIAL
+                state == MedtrumPumpState.FILLED && !patchPrimed                         -> SetupStep.FILLED
+                state == MedtrumPumpState.PRIMING                                        -> SetupStep.PRIMING
+                state == MedtrumPumpState.PRIMED || state == MedtrumPumpState.EJECTED    -> SetupStep.PRIMED
+                state == MedtrumPumpState.ACTIVE || state == MedtrumPumpState.ACTIVE_ALT -> SetupStep.ACTIVATED
+                state.isSuspendedByPump() && patchStep in ACTIVATION_STEPS               -> SetupStep.ACTIVATED
+                state == MedtrumPumpState.STOPPED                                        -> SetupStep.STOPPED
+                else                                                                     -> SetupStep.ERROR
+            }
     }
 }

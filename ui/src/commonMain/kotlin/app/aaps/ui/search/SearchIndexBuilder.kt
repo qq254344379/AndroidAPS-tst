@@ -1,12 +1,15 @@
 package app.aaps.ui.search
 
 import app.aaps.core.data.plugin.PluginType
+import app.aaps.core.interfaces.configuration.Config
 import app.aaps.core.interfaces.plugin.ActivePlugin
+import app.aaps.core.interfaces.plugin.EnforcedState
 import app.aaps.core.interfaces.plugin.PluginBase
 import app.aaps.core.interfaces.resources.TextResolver
 import app.aaps.core.keys.interfaces.PreferenceKey
 import app.aaps.core.keys.interfaces.Preferences
 import app.aaps.core.keys.interfaces.TextRef
+import app.aaps.core.keys.interfaces.VisibilityContext
 import app.aaps.core.ui.compose.preference.PreferenceSubScreenDef
 import app.aaps.core.ui.search.SearchableItem
 import app.aaps.core.ui.search.SearchableProvider
@@ -24,11 +27,14 @@ import dev.zacsweers.metro.SingleIn
  * Index is built lazily on first search to avoid startup delay.
  */
 @SingleIn(AppScope::class)
-class SearchIndexBuilder @Inject constructor(
+@Inject
+class SearchIndexBuilder(
     private val activePlugin: ActivePlugin,
     private val providers: Set<SearchableProvider>,
     private val preferences: Preferences,
-    private val rh: TextResolver
+    private val config: Config,
+    private val rh: TextResolver,
+    private val visibilityContext: VisibilityContext
 ) {
 
     private var cachedIndex: List<SearchIndexEntry>? = null
@@ -132,6 +138,7 @@ class SearchIndexBuilder @Inject constructor(
         // 2. Collect from SearchableProviders (built-in screens, dialogs)
         providers.forEach { provider ->
             provider.getSearchableItems().forEach { item ->
+                if (item is SearchableItem.Category && !item.screenDef.isShown()) return@forEach
                 addIfNew(createIndexEntry(item))
             }
         }
@@ -150,6 +157,14 @@ class SearchIndexBuilder @Inject constructor(
      * the master and can't be changed or configured locally — so BG source plugins, their settings
      * screens and their keys stay out of search there too (mirrors ConfigurationViewModel's gate).
      */
+    /**
+     * Same rule as the preference screen: a screen is hidden when an item marked
+     * `hideParentScreenIfHidden` is hidden by its own visibility rule (e.g. the Prime/Fill presets
+     * on a pump that cannot be primed from AAPS).
+     */
+    private fun PreferenceSubScreenDef.isShown(): Boolean =
+        items.none { it is PreferenceKey && it.hideParentScreenIfHidden && !it.visibility.isVisible(visibilityContext) }
+
     private fun PluginBase.categoryAvailable(): Boolean =
         !(preferences.nsclientMode && pluginDescription.mainType == PluginType.BGSOURCE)
 
@@ -159,17 +174,17 @@ class SearchIndexBuilder @Inject constructor(
      * row drops out of search.
      */
     private fun PluginBase.isListVisible(): Boolean =
-        categoryAvailable() && showInList(pluginDescription.mainType) && pluginDescription.pluginName != null
+        categoryAvailable() && showInList() && pluginDescription.pluginName != null
 
     /**
      * A plugin's settings (screen/category and individual preference keys) are searchable when the
-     * plugin is list-visible or permanently enabled. alwaysEnabled plugins (e.g. Safety) are hidden
+     * plugin is list-visible or enforced ENABLED. Enforced plugins (e.g. Safety) are hidden
      * from the Config Builder list only because they cannot be toggled — their settings are still
-     * user-facing and shown in Preferences. VirtualPump on a client is hidden and not alwaysEnabled,
+     * user-facing and shown in Preferences. VirtualPump on a client is hidden and not enforced,
      * so its settings stay out of search — the values come from the master and aren't editable locally.
      */
     private fun PluginBase.hasSearchableSettings(): Boolean =
-        categoryAvailable() && (showInList(pluginDescription.mainType) || pluginDescription.alwaysEnabled) && pluginDescription.pluginName != null
+        categoryAvailable() && (showInList() || enforcedState() == EnforcedState.Enabled) && pluginDescription.pluginName != null
 
     private fun collectPlugins(entries: MutableList<SearchIndexEntry>, seenKeys: MutableSet<String>) {
         activePlugin.getPluginsList()
@@ -206,7 +221,7 @@ class SearchIndexBuilder @Inject constructor(
 
     private fun collectNestedScreens(screen: PreferenceSubScreenDef, plugin: PluginBase, entries: MutableList<SearchIndexEntry>, seenKeys: MutableSet<String>) {
         screen.items.forEach { item ->
-            if (item is PreferenceSubScreenDef) {
+            if (item is PreferenceSubScreenDef && item.isShown()) {
                 val screenItem = SearchableItem.Category(item, ownerPlugin = plugin)
                 val entry = createIndexEntry(screenItem)
                 val uniqueKey = "${entry.category.name}_${entry.item.key}"
@@ -218,20 +233,32 @@ class SearchIndexBuilder @Inject constructor(
         }
     }
 
-    private data class ParentScreenInfo(val key: String, val plugin: PluginBase?)
+    private data class ParentScreenInfo(val key: String, val plugin: PluginBase?, val item: PreferenceKey)
 
     private fun collectPreferenceKeys(entries: MutableList<SearchIndexEntry>, seenKeys: MutableSet<String>) {
         // Get all preference keys from registered enums
-        val allKeys = preferences.getAllPreferenceKeys()
+        val registered = preferences.getAllPreferenceKeys()
 
         // Build a map of preference key to parent screen info (screen key + owning plugin)
         val parentScreenMap = buildParentScreenMap()
 
+        // And every item a screen shows, also one no enum registers: an item that only opens a screen or a page, as
+        // "Alert kinds" and "Display over other apps" under Local alerts. Such an item is on the screen only where the
+        // platform has it, so search finds it where the screen shows it, and nowhere else.
+        val registeredKeys = registered.map { it.key }.toSet()
+        val allKeys = registered + parentScreenMap.values.map { it.item }.filter { it.key !in registeredKeys }
+
         allKeys.forEach { prefKey ->
             // Skip keys not visible in the current build mode (mirror calculatePreferenceVisibility)
+            // Platform first: a row this shell cannot honour is not a result the user can act on,
+            // and search is the other way a hidden preference gets back on screen.
+            if (config.platform !in prefKey.platforms) return@forEach
             if (preferences.apsMode && !prefKey.showInApsMode) return@forEach
             if (preferences.nsclientMode && !prefKey.showInNsClientMode) return@forEach
             if (preferences.pumpControlMode && !prefKey.showInPumpControlMode) return@forEach
+            // The key's own runtime rule, as on the preference screen (e.g. insulin age on a patch pump,
+            // battery age on a pump without a replaceable battery).
+            if (!prefKey.visibility.isVisible(visibilityContext)) return@forEach
 
             val parentInfo = parentScreenMap[prefKey.key]
             // Skip keys whose owning plugin has no searchable settings (e.g. VirtualPump on a client — its
@@ -284,7 +311,7 @@ class SearchIndexBuilder @Inject constructor(
                     // disabled one and navigates to the screen that is actually in use.
                     val existing = map[item.key]
                     if (existing == null || (plugin?.isEnabled() == true && existing.plugin?.isEnabled() != true))
-                        map[item.key] = ParentScreenInfo(screenKey, plugin)
+                        map[item.key] = ParentScreenInfo(screenKey, plugin, item)
                 }
 
                 is PreferenceSubScreenDef -> collectPreferenceKeysFromScreen(item, item.key, plugin, map)

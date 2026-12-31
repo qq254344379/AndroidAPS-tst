@@ -1,62 +1,45 @@
 plugins {
-    id("kmp-test-defaults")
-    kotlin("multiplatform")
-    // NOT com.android.library. AGP 9 refuses that plugin together with the multiplatform plugin.
-    alias(libs.plugins.android.kmp.library)
+    id("kmp-android-library")
     alias(libs.plugins.compose.compiler)
     alias(libs.plugins.metro)
 }
 
 /**
- * The app's shell: navigation and the composable root.
+ * Modules under `:plugins:` that are libraries, not feature plugins. They register nothing into the
+ * plugin map, so this shell does not need them: the plugin that uses one depends on it directly.
+ */
+val PLUGIN_LIBRARIES = setOf(
+    // KEKS authentication for Dexcom ONE+ / G7.
+    ":plugins:source:dexcomg7:libkeks",
+    // The Dexcom ONE+ / G7 BLE driver. The plugin itself is in :plugins:source:dexcomg7.
+    ":plugins:source:dexcomg7:driver",
+    // Its emulated sensors.
+    ":plugins:source:dexcomg7:emulator",
+)
+
+/**
+ * The shared part of every app: navigation, the composable root and the start sequence.
  *
  * `:app` cannot be multiplatform - it is `com.android.application`, and it owns the product flavours
- * and the Android entry points. So the part of it that is really just UI lives here instead, in a
- * module that can become multiplatform.
+ * and the Android entry points. So the part of it that is the same on every platform lives here
+ * instead. Android, iOS and the desktop all build on it.
  *
  * The plugin dependencies moved here from `:app` rather than being copied: they are `api`, so `:app`
  * still sees them for its DI graph. That keeps the number of edges in the build graph the same bar
  * one, which matters because every plugin is on this list.
  *
- * `AppRoute` and `AppNavGraph` are both in **commonMain**, and every module this one depends on
- * already has Apple targets. Three things still have to happen before this module can declare its
- * own, and they are all inside `AppNavGraph`:
- *
- *  1. **Seven `R.string` references**, aliased in from `:plugins:main` and `:core:ui`. Both modules
- *     already generate `TextRef`s, so this is the usual name-preserving swap.
- *  2. **`backStackEntry.arguments?.getString(...)`** - `arguments` is a `Bundle` on Android and a
- *     `SavedState` in multiplatform navigation, so those reads need the `SavedState` API.
- *  3. A stale `androidx.compose.ui.res.stringResource` import.
- *
- * The navigation dependency is already the JetBrains republish, so nothing is waiting on that.
- * `:plugins:sync` is multiplatform now too - an older note here said otherwise.
+ * `:implementation` is here for `AppStartSequence`, which runs its migrations and its schedulers. The
+ * plugins already depend on it, so this adds no new step to the build order.
  */
 kotlin {
     android {
         namespace = "app.aaps.appshell"
-        compileSdk = Versions.compileSdk
-        minSdk = Versions.minSdk
         androidResources { enable = true }
         withHostTest {
             isIncludeAndroidResources = true
             isReturnDefaultValues = true
         }
-        compilerOptions { jvmTarget.set(Versions.jvmTarget) }
-
-        lint {
-            checkReleaseBuilds = false
-            disable += "MissingTranslation"
-            disable += "ExtraTranslation"
-        }
     }
-
-
-    iosArm64()
-    iosSimulatorArm64()
-
-    // Desktop (Windows/macOS/Linux). Compose Multiplatform resolves its `desktop` variant from a
-    // plain jvm() target, so no special target name is needed.
-    jvm()
 
     sourceSets {
         commonMain {
@@ -67,29 +50,32 @@ kotlin {
                 api(project(":core:objects"))
                 api(project(":core:ui"))
                 api(project(":ui"))
+                implementation(project(":implementation"))
 
                 // Feature plugins self-register into the plugin map. This list moved here from `:app`
                 // with the navigation graph that routes to them; `api` so `:app` still builds its
                 // graph against them. Adding or removing a plugin stays an edit in settings.gradle.
+                // Exception: :plugins:source:libre2 reads the sensor itself, so `:app` links it only in the
+                // full and pumpcontrol flavours. A plugin listed here is in every flavour.
+                val flavourPlugins = setOf(":plugins:source:libre2")
                 rootProject.subprojects
-                    .filter { it.path.startsWith(":plugins:") && it.buildFile.exists() }
+                    .filter { it.path.startsWith(":plugins:") && it.path !in flavourPlugins && it.buildFile.exists() && it.path !in PLUGIN_LIBRARIES }
                     .forEach { api(project(it.path)) }
 
-                api(libs.cmp.runtime)
-                api(libs.cmp.foundation)
-                api(libs.cmp.ui)
-                api(libs.cmp.material3)
-                api(libs.cmp.material.icons.extended)
+                api(libs.jetbrains.compose.runtime)
+                api(libs.jetbrains.compose.foundation)
+                api(libs.jetbrains.compose.ui)
+                api(libs.jetbrains.compose.material3)
+                api(libs.jetbrains.compose.material.icons.extended)
                 // The JetBrains republishes, not the plain androidx ones: same package names, with
                 // Apple targets. Same choice as :core:ui and :ui.
-                api(libs.androidx.compose.navigation)
+                api(libs.jetbrains.androidx.compose.navigation)
                 api(libs.jetbrains.lifecycle.runtime.compose)
             }
         }
 
         androidMain {
             dependencies {
-                api(project.dependencies.platform(libs.androidx.compose.bom))
                 implementation(libs.androidx.activity.compose)
             }
         }
@@ -101,6 +87,16 @@ kotlin {
                 implementation(libs.org.mockito.kotlin)
                 implementation(libs.com.google.truth)
                 implementation(libs.kotlinx.coroutines.test)
+                // Compose UI tests on the JVM via Robolectric. Declared here rather than through
+                // `compose-test-module-dependencies`, because that convention plugin applies
+                // com.android.library, which AGP 9 refuses next to the multiplatform plugin.
+                // createComposeRule() is a JUnit4 rule, so the vintage engine bridges these onto the
+                // JUnit Platform beside the Jupiter tests.
+                implementation(libs.jetbrains.compose.ui.test.junit4)
+                implementation(libs.org.robolectric)
+                // Supplies the manifest holding the activity createComposeRule() launches.
+                implementation(libs.androidx.compose.ui.test.manifest)
+                runtimeOnly(libs.org.junit.vintage.engine)
                 runtimeOnly(libs.org.junit.platform.launcher)
             }
         }

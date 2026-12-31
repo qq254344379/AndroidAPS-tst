@@ -30,10 +30,12 @@ data class InterfaceIDs @Ignore constructor(
         DANA_R_KOREAN,
         DANA_RV2,
         DANA_I,
+        DANA_I2,
         DANA_RS,
         DANA_RS_KOREAN,
         OMNIPOD_EROS,
         OMNIPOD_DASH,
+        OMNIPOD_5,
         MEDTRONIC_512_517,
         MEDTRONIC_515_715,
         MEDTRONIC_522_722,
@@ -53,6 +55,7 @@ data class InterfaceIDs @Ignore constructor(
         MEDTRUM_UNTESTED,
         USER,
         CACHE,
+        CARELEVO,
         EQUIL;
 
         companion object {

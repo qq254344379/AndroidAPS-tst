@@ -1,6 +1,5 @@
 package app.aaps.plugins.sync.wear.compose
 
-import app.aaps.plugins.sync.SyncStrings
 import android.graphics.BitmapFactory
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.Stable
@@ -8,6 +7,7 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import app.aaps.core.interfaces.InterfacesStrings
 import app.aaps.core.interfaces.logging.AAPSLogger
 import app.aaps.core.interfaces.logging.LTag
 import app.aaps.core.interfaces.maintenance.FileListProvider
@@ -25,8 +25,11 @@ import app.aaps.core.interfaces.rx.weardata.EventData
 import app.aaps.core.interfaces.utils.DateUtil
 import app.aaps.core.interfaces.versionChecker.VersionCheckerUtils
 import app.aaps.core.keys.BooleanKey
+import app.aaps.core.keys.PushedWatchfaceId
+import app.aaps.core.keys.StringKey
 import app.aaps.core.keys.StringNonKey
 import app.aaps.core.keys.interfaces.Preferences
+import app.aaps.plugins.sync.SyncStrings
 import app.aaps.plugins.sync.wear.WearPlugin
 import app.aaps.shared.impl.weardata.JsonKeyValues
 import app.aaps.shared.impl.weardata.JsonKeys
@@ -55,11 +58,28 @@ data class WearUiState(
     val hasCustomWatchface: Boolean = false,
     val watchfaceName: String = "",
     val watchfaceImage: ImageBitmap? = null,
+    /** The phone's choice of pushed face, as a `PushedWatchfaceId` value */
+    val selectedWatchface: String = PushedWatchfaceId.CWF,
+    /** Whether the connected watch reported Watch Face Push (Wear OS 6+); the face choice shows only then */
+    val watchFacePushSupported: Boolean = false,
+    /** The face the watch reported holding, as a `PushedWatchfaceId` value, or null when unknown or none */
+    val installedWatchface: String? = null,
+    /** The faces the wear app on the watch can install; another face needs a newer wear app first */
+    val installableWatchfaces: List<String> = PushedWatchfaceId.ALL,
+    /** Name of a custom watchface just sent while another face than the custom one is selected; the screen says so once, then clears it */
+    val customWatchfaceNotShown: String? = null,
     val showInfos: Boolean = false,
     val cwfInfosState: CwfInfosState? = null,
     val showImportList: Boolean = false,
     val importItems: List<CwfImportItemState> = emptyList()
-)
+) {
+
+    /**
+     * Whether the chosen pushed face is the one that shows the custom watchface. When it is not, a
+     * loaded zip reaches the watch but stays invisible there until the choice changes.
+     */
+    val customWatchfaceSelected: Boolean get() = selectedWatchface == PushedWatchfaceId.CWF
+}
 
 @Immutable
 data class CwfInfosState(
@@ -99,7 +119,8 @@ data class CwfImportItemState(
 @ContributesIntoMap(AppScope::class, binding = binding<ViewModel>())
 @ViewModelKey
 @Stable
-class WearViewModel @Inject constructor(
+@Inject
+class WearViewModel(
     private val wearPlugin: WearPlugin,
     private val rxBus: RxBus,
     private val rh: ResourceHelper,
@@ -139,6 +160,22 @@ class WearViewModel @Inject constructor(
             }
         }
         viewModelScope.launch {
+            preferences.observe(StringKey.WearPushedWatchface).collect { face ->
+                _uiState.update { it.copy(selectedWatchface = face) }
+            }
+        }
+        viewModelScope.launch {
+            wearPlugin.watchFacePushStatus.collect { status ->
+                _uiState.update {
+                    it.copy(
+                        watchFacePushSupported = status?.supported == true,
+                        installedWatchface = status?.installedFace,
+                        installableWatchfaces = PushedWatchfaceId.installable(status?.knownFaces.orEmpty())
+                    )
+                }
+            }
+        }
+        viewModelScope.launch {
             rxBus.toFlow(EventWearUpdateGui::class).collect { event ->
                 if (event.exportFile) {
                     _toastEvent.emit(rh.gs(SyncStrings.wear_new_custom_watchface_exported))
@@ -157,8 +194,14 @@ class WearViewModel @Inject constructor(
         }
     }
 
+    /**
+     * Sends everything to the watch again, and a ping, which the watch always answers with its Watch Face Push
+     * status. Without the ping the face choice could stay hidden: after the wear app started, its first status can
+     * be lost before its message service runs, and later it reports only a status that changed, so it stays silent.
+     */
     fun resendData() {
         rxBus.send(EventData.ActionResendData("WearScreen"))
+        rxBus.send(EventMobileToWear(EventData.ActionPing(dateUtil.now())))
     }
 
     fun openSettingsOnWear() {
@@ -169,6 +212,11 @@ class WearViewModel @Inject constructor(
         rxBus.send(EventMobileToWear(EventData.ActionrequestCustomWatchface(true)))
     }
 
+    /** Stores the wearer's choice of pushed face; the plugin observes the key and resends the preferences to the watch */
+    fun selectPushedWatchface(face: String) {
+        preferences.put(StringKey.WearPushedWatchface, face)
+    }
+
     fun showCwfInfos() {
         val cwfData = wearPlugin.savedCustomWatchface.value ?: return
         val metadata = cwfData.metadata
@@ -176,9 +224,9 @@ class WearViewModel @Inject constructor(
 
         val titleName = metadata[CwfMetadataKey.CWF_NAME] ?: ""
         val authorVersion = metadata[CwfMetadataKey.CWF_AUTHOR_VERSION]
-        val title = if (authorVersion != null) "$titleName ($authorVersion)" else titleName
+        val title = if (authorVersion != null) rh.gs(InterfacesStrings.value_with_detail, titleName, authorVersion) else titleName
 
-        val fileName = metadata[CwfMetadataKey.CWF_FILENAME]?.let { "$it${ZipWatchfaceFormat.CWF_EXTENSION}" } ?: ""
+        val fileName = metadata[CwfMetadataKey.CWF_FILENAME]?.let { "$it.${ZipWatchfaceFormat.CWF_EXTENSION}" } ?: ""
 
         val prefItems = metadata
             .filter { it.key.isPref && (it.value.lowercase() == "true" || it.value.lowercase() == "false") }
@@ -289,7 +337,20 @@ class WearViewModel @Inject constructor(
         preferences.put(StringNonKey.WearCwfAuthorVersion, metadata[CwfMetadataKey.CWF_AUTHOR_VERSION] ?: "")
         preferences.put(StringNonKey.WearCwfFileName, metadata[CwfMetadataKey.CWF_FILENAME] ?: "")
         rxBus.send(EventMobileToWearWatchface(cwfFile.zipByteArray))
-        _uiState.update { it.copy(showImportList = false, importItems = emptyList()) }
+        _uiState.update { state ->
+            // Sent and stored either way; but with the complications face on the wrist nothing
+            // draws it, and the wearer should hear that now rather than wonder later
+            val hidden = state.watchFacePushSupported && !state.customWatchfaceSelected
+            state.copy(
+                showImportList = false,
+                importItems = emptyList(),
+                customWatchfaceNotShown = if (hidden) metadata[CwfMetadataKey.CWF_NAME] ?: "" else null
+            )
+        }
+    }
+
+    fun dismissCustomWatchfaceNotShown() {
+        _uiState.update { it.copy(customWatchfaceNotShown = null) }
     }
 
     fun hideImportList() {

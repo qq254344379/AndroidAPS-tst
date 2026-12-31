@@ -20,14 +20,8 @@ enum class IntKey(
     private val entriesRefs: Map<Int, TextRef> = emptyMap(),
     override val defaultedBySM: Boolean = false,
     override val calculatedDefaultValue: Boolean = false,
-    override val showInApsMode: Boolean = true,
-    override val showInNsClientMode: Boolean = true,
-    override val showInPumpControlMode: Boolean = true,
     override val dependency: BooleanPreferenceKey? = null,
-    override val negativeDependency: BooleanPreferenceKey? = null,
-    override val hideParentScreenIfHidden: Boolean = false,
     override val engineeringModeOnly: Boolean = false,
-    override val exportable: Boolean = true,
     override val visibility: ElementVisibility = ElementVisibility.ALWAYS,
     override val enabledCondition: PreferenceEnabledCondition = PreferenceEnabledCondition.ALWAYS,
     override val unitType: UnitType = UnitType.NONE,
@@ -121,6 +115,8 @@ enum class IntKey(
         title = KeysStrings.pref_title_sage_warning,
         defaultedBySM = true,
         unitType = UnitType.HOURS,
+        // A CGM source that knows its sensor's lifetime sets the limits itself
+        visibility = ElementVisibility.SENSOR_LIFETIME_UNKNOWN,
         sync = SyncSpec(SyncChannel.Cold, SyncDirection.Bidirectional)
     ),
     OverviewSageCritical(
@@ -131,6 +127,7 @@ enum class IntKey(
         title = KeysStrings.pref_title_sage_critical,
         defaultedBySM = true,
         unitType = UnitType.HOURS,
+        visibility = ElementVisibility.SENSOR_LIFETIME_UNKNOWN,
         sync = SyncSpec(SyncChannel.Cold, SyncDirection.Bidirectional)
     ),
     OverviewSbatWarning(
@@ -160,6 +157,7 @@ enum class IntKey(
         max = 1000,
         title = KeysStrings.pref_title_bage_warning,
         defaultedBySM = true,
+        visibility = ElementVisibility.BATTERY_REPLACEABLE,
         unitType = UnitType.HOURS,
         sync = SyncSpec(SyncChannel.Cold, SyncDirection.Bidirectional)
     ),
@@ -170,6 +168,7 @@ enum class IntKey(
         max = 1000,
         title = KeysStrings.pref_title_bage_critical,
         defaultedBySM = true,
+        visibility = ElementVisibility.BATTERY_REPLACEABLE,
         unitType = UnitType.HOURS,
         sync = SyncSpec(SyncChannel.Cold, SyncDirection.Bidirectional)
     ),
@@ -404,7 +403,6 @@ enum class IntKey(
         max = 10000,
         title = KeysStrings.pref_title_stale_data_threshold,
         defaultedBySM = true,
-        dependency = BooleanKey.AlertMissedBgReading,
         unitType = UnitType.MIN
     ),
     AlertsPumpUnreachableThreshold(

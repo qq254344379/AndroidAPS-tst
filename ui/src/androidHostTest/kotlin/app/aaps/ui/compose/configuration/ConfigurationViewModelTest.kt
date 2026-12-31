@@ -6,7 +6,10 @@ import app.aaps.core.interfaces.configuration.ConfigBuilder
 import app.aaps.core.interfaces.plugin.ActivePlugin
 import app.aaps.core.interfaces.plugin.PluginBase
 import app.aaps.core.interfaces.plugin.PluginDescription
+import app.aaps.core.interfaces.source.BgSource
+import app.aaps.core.interfaces.source.BgSourceGroup
 import app.aaps.core.keys.interfaces.Preferences
+import app.aaps.ui.UiStrings
 import com.google.common.truth.Truth.assertThat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -115,6 +118,115 @@ internal class ConfigurationViewModelTest {
 
         assertThat(sut.uiState.value.pluginSwitchConfirmation).isNull()
         verify(configBuilder, never()).requestPluginSwitch(any(), any(), any())
+    }
+
+    private fun plugins(vararg names: String): ArrayList<PluginBase> = ArrayList(names.map { name ->
+        mock<PluginBase>().also {
+            whenever(it.pluginDescription).thenReturn(PluginDescription())
+            whenever(it.name).thenReturn(name)
+        }
+    })
+
+    private fun namesIn(type: PluginType) = sut.uiState.value.categories.first { it.type == type }.plugins.map { it.name }
+
+    @Test
+    fun `pumps are listed in alphabetical order ignoring case`() {
+        // Built before the stubbing below: mocks stubbed inside another whenever() leave it unfinished.
+        val pumps = plugins("Virtual pump", "Medtronic", "eopatch2", "Accu-Chek Combo", "Dana-i/RS")
+        whenever(activePlugin.getSpecificPluginsVisibleInList(any())).thenReturn(ArrayList<PluginBase>())
+        whenever(activePlugin.getSpecificPluginsVisibleInList(PluginType.PUMP)).thenReturn(pumps)
+
+        sut.dismissHardwarePumpDialog()
+
+        assertThat(namesIn(PluginType.PUMP)).containsExactly("Accu-Chek Combo", "Dana-i/RS", "eopatch2", "Medtronic", "Virtual pump").inOrder()
+    }
+
+    @Test
+    fun `BG sources are listed in alphabetical order ignoring case`() {
+        val sources = plugins("xDrip+", "Dexcom", "Random BG", "eversense", "Glimp")
+        whenever(activePlugin.getSpecificPluginsVisibleInList(any())).thenReturn(ArrayList<PluginBase>())
+        whenever(activePlugin.getSpecificPluginsVisibleInList(PluginType.BGSOURCE)).thenReturn(sources)
+
+        sut.dismissHardwarePumpDialog()
+
+        assertThat(namesIn(PluginType.BGSOURCE)).containsExactly("Dexcom", "eversense", "Glimp", "Random BG", "xDrip+").inOrder()
+        // All of them are in one group, so there is no heading.
+        assertThat(sut.uiState.value.categories.first { it.type == PluginType.BGSOURCE }.headings).isEmpty()
+    }
+
+    private fun sources(vararg named: Pair<String, BgSourceGroup>): ArrayList<PluginBase> = ArrayList(named.map { (name, group) ->
+        mock<PluginBase>(extraInterfaces = arrayOf(BgSource::class)).also {
+            whenever(it.pluginDescription).thenReturn(PluginDescription())
+            whenever(it.name).thenReturn(name)
+            whenever((it as BgSource).sourceGroup).thenReturn(group)
+        }
+    })
+
+    @Test
+    fun `BG sources are in groups, direct first and for testing last, each by name, with a heading above each group`() {
+        val sources = sources(
+            "xDrip+" to BgSourceGroup.THROUGH_APP,
+            "Random BG" to BgSourceGroup.TESTING,
+            "Eversense" to BgSourceGroup.DIRECT,
+            "Dexcom" to BgSourceGroup.THROUGH_APP,
+            "Dexcom G7 / ONE+" to BgSourceGroup.DIRECT
+        )
+        whenever(activePlugin.getSpecificPluginsVisibleInList(any())).thenReturn(ArrayList<PluginBase>())
+        whenever(activePlugin.getSpecificPluginsVisibleInList(PluginType.BGSOURCE)).thenReturn(sources)
+
+        sut.dismissHardwarePumpDialog()
+
+        assertThat(namesIn(PluginType.BGSOURCE)).containsExactly("Dexcom G7 / ONE+", "Eversense", "Dexcom", "xDrip+", "Random BG").inOrder()
+        assertThat(sut.uiState.value.categories.first { it.type == PluginType.BGSOURCE }.headings).containsExactly(
+            0, UiStrings.configuration_bg_source_direct,
+            2, UiStrings.configuration_bg_source_through_app,
+            4, UiStrings.configuration_bg_source_testing
+        )
+    }
+
+    @Test
+    fun `other categories keep the order of the plugins`() {
+        val general = plugins("Wear", "Automation", "Food")
+        whenever(activePlugin.getSpecificPluginsVisibleInList(any())).thenReturn(ArrayList<PluginBase>())
+        whenever(activePlugin.getSpecificPluginsVisibleInList(PluginType.GENERAL)).thenReturn(general)
+
+        sut.dismissHardwarePumpDialog()
+
+        assertThat(namesIn(PluginType.GENERAL)).containsExactly("Wear", "Automation", "Food").inOrder()
+    }
+
+    @Test
+    fun `a master lists the BG source and the pump first, then the other categories`() {
+        // Built before the stubbing below: mocks stubbed inside another whenever() leave it unfinished.
+        val plugins = plugins("A plugin")
+        whenever(activePlugin.getSpecificPluginsVisibleInList(any())).thenReturn(plugins)
+        whenever(config.APS).thenReturn(true)
+
+        sut.dismissHardwarePumpDialog()
+
+        assertThat(sut.uiState.value.categories.map { it.type }).containsExactly(
+            PluginType.BGSOURCE, PluginType.PUMP, PluginType.SMOOTHING, PluginType.CALIBRATION, PluginType.SENSITIVITY,
+            PluginType.APS, PluginType.LOOP, PluginType.CONSTRAINTS, PluginType.SYNC, PluginType.GENERAL
+        ).inOrder()
+    }
+
+    /** The rules of the row are in `EnabledPluginsRowTest`. This only checks that the categories carry it. */
+    @Test
+    fun `a category row lists the enabled plugin and what a tap on it opens`() {
+        val pump = mock<PluginBase>().also {
+            whenever(it.pluginDescription).thenReturn(PluginDescription())
+            whenever(it.name).thenReturn("Omnipod Dash")
+            whenever(it.isEnabled(PluginType.PUMP)).thenReturn(true)
+            whenever(it.hasComposeContent()).thenReturn(true)
+        }
+        whenever(activePlugin.getSpecificPluginsVisibleInList(any())).thenReturn(ArrayList<PluginBase>())
+        whenever(activePlugin.getSpecificPluginsVisibleInList(PluginType.PUMP)).thenReturn(arrayListOf(pump))
+
+        sut.dismissHardwarePumpDialog()
+
+        val row = sut.uiState.value.categories.first { it.type == PluginType.PUMP }.enabledRow
+        assertThat(row.items.map { it.name to it.shortcut }).containsExactly("Omnipod Dash" to PluginShortcut.SCREEN)
+        assertThat(row.moreCount).isEqualTo(0)
     }
 
     @Test

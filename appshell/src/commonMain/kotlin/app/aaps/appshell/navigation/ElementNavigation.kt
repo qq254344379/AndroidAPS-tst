@@ -3,22 +3,26 @@ package app.aaps.appshell.navigation
 import androidx.navigation.NavController
 import app.aaps.core.data.ue.Sources
 import app.aaps.core.interfaces.configuration.ConfigBuilder
+import app.aaps.core.interfaces.navigation.ElementType
+import app.aaps.core.interfaces.notifications.NotificationId
 import app.aaps.core.interfaces.plugin.ActivePlugin
 import app.aaps.core.interfaces.plugin.PluginBase
 import app.aaps.core.interfaces.protection.ProtectionCheck
+import app.aaps.core.interfaces.pump.PatchPump
 import app.aaps.core.interfaces.protection.ProtectionResult
-import app.aaps.core.interfaces.source.DexcomBoyda
-import app.aaps.ui.compose.careDialog.CareportalEventType
-import app.aaps.core.interfaces.navigation.ElementType
-import app.aaps.core.interfaces.notifications.NotificationId
+import app.aaps.core.interfaces.source.BgSource
+import app.aaps.core.interfaces.source.CalibrationMode
+import app.aaps.core.interfaces.source.CgmDriver
 import app.aaps.core.keys.StringKey
-import app.aaps.core.ui.search.SearchableItem
-import app.aaps.ui.compose.quickLaunch.QuickLaunchAction
-import app.aaps.ui.search.SearchIndexEntry
 import app.aaps.core.ui.compose.ScreenMode
 import app.aaps.core.ui.compose.navigation.NavigationRequest
-import app.aaps.ui.compose.main.MainViewModel
+import app.aaps.core.ui.search.SearchableItem
+import app.aaps.ui.compose.careDialog.CareportalEventType
 import app.aaps.ui.compose.fillDialog.FillPreselect
+import app.aaps.ui.compose.main.MainViewModel
+import app.aaps.ui.compose.quickLaunch.QuickLaunchAction
+import app.aaps.ui.keys.UiIntentKey
+import app.aaps.ui.search.SearchIndexEntry
 
 /**
  * Where a tap in the drawer, the toolbar or a search result actually goes.
@@ -31,8 +35,9 @@ import app.aaps.ui.compose.fillDialog.FillPreselect
  * Two things genuinely are platform specific and are passed in: launching another app for a CGM, and
  * closing the app. Everything else is shared.
  *
- * @param onOpenCgmApp opens the CGM app by package name. Android only; elsewhere there is no app to
- *   open, and the caller should say so rather than doing nothing quietly.
+ * @param onOpenCgmApp opens the first of these packages that is installed (a vendor app has several, for
+ *   regions and units). Android only; elsewhere there is no app to open, and the caller should say so rather
+ *   than doing nothing quietly.
  * @param onExit closes the window or activity. Called **before** `configBuilder.exitApp`, which is
  *   what the phone did: the UI goes first, then the app records the exit and stops the process.
  */
@@ -43,8 +48,7 @@ class ElementNavigator(
     val activePlugin: ActivePlugin,
     val protectionCheck: ProtectionCheck,
     private val configBuilder: ConfigBuilder,
-    private val dexcomBoyda: DexcomBoyda,
-    private val onOpenCgmApp: (packageName: String) -> Unit,
+    private val onOpenCgmApp: (packages: List<String>) -> Unit,
     private val onExit: () -> Unit,
     val onRequestDirectoryAccess: () -> Unit,
     val onOpenUrl: (url: String) -> Unit
@@ -67,6 +71,12 @@ class ElementNavigator(
 
             is NavigationRequest.PluginPreferences -> guarded(ElementType.SETTINGS.protection) {
                 navController.navigate(AppRoute.PluginPreferences.createRoute(request.pluginKey))
+            }
+
+            // Switching a plugin is a settings change, so the password is asked here, where the
+            // switching happens. The Configuration list opens without it.
+            is NavigationRequest.PluginCategory    -> guarded(ElementType.SETTINGS.protection) {
+                navController.navigate(AppRoute.PluginCategory.createRoute(request.type.ordinal))
             }
         }
     }
@@ -130,10 +140,10 @@ class ElementNavigator(
             ElementType.QUICK_WIZARD_MANAGEMENT -> navController.navigate(AppRoute.QuickWizardManagement.createRoute(mode))
             ElementType.FOOD_MANAGEMENT         -> navController.navigate(AppRoute.FoodManagement.route)
             ElementType.RUNNING_MODE            -> navController.navigate(AppRoute.RunningMode.route)
-            ElementType.SCENE_MANAGEMENT        -> navController.navigate(AppRoute.SceneList.route)
+            ElementType.SCENE_MANAGEMENT        -> navController.navigate(AppRoute.SceneList.createRoute(mode))
             ElementType.AUTOMATION_MANAGEMENT   -> navController.navigate(AppRoute.AutomationList.route)
             ElementType.AUTHORIZED_CLIENTS      -> navController.navigate(AppRoute.AuthorizedClients.route)
-            ElementType.PAIR_WITH_MASTER        -> navController.navigate(AppRoute.PairWithMaster.route)
+            ElementType.PAIR_WITH_MASTER        -> navController.navigate(AppRoute.PairWithMaster.createRoute())
             ElementType.QUICK_LAUNCH_CONFIG     -> navController.navigate(AppRoute.QuickLaunchConfig.route)
 
             // Treatment dialogs
@@ -146,11 +156,18 @@ class ElementNavigator(
             ElementType.TEMP_BASAL              -> navController.navigate(AppRoute.TempBasalDialog.route)
             ElementType.EXTENDED_BOLUS          -> navController.navigate(AppRoute.ExtendedBolusDialog.route)
 
-            // CGM
-            ElementType.CGM_XDRIP               -> onOpenCgmApp("com.eveningoutpost.dexdrip")
-            ElementType.CGM_DEX                 -> dexcomBoyda.dexcomPackages().forEach { onOpenCgmApp(it) }
+            // CGM: a CGM driver's own screen, else the vendor app the source reads (packages from the CGM app catalog)
+            ElementType.CGM                     -> activePlugin.activeBgSource.let { source ->
+                if (source is CgmDriver && source is PluginBase) openPlugin(source, navController, activePlugin)
+                else openSourceApp(source)
+            }
 
-            ElementType.CALIBRATION             -> navController.navigate(AppRoute.CalibrationDialog.route)
+            // The vendor app calibrates (OWN_APP): open it. Otherwise the AAPS dialog, which passes the value on (or, for a
+            // sensor calibrated on the pump, says so: the button is hidden then, this is for any other way in)
+            ElementType.CALIBRATION             -> activePlugin.activeBgSource.let { source ->
+                if (source.calibrationMode == CalibrationMode.OWN_APP) openSourceApp(source)
+                else navController.navigate(AppRoute.CalibrationDialog.route)
+            }
 
             // Careportal
             ElementType.BG_CHECK                -> navController.navigate(AppRoute.CareDialog.createRoute(CareportalEventType.BGCHECK.ordinal))
@@ -173,6 +190,12 @@ class ElementNavigator(
 
             ElementType.PUMP                    -> openPlugin(activePlugin.activePumpInternal as PluginBase, navController, activePlugin)
 
+            // The Bolus protection has passed, so the pump's screen starts the change without asking again
+            ElementType.PATCH_CHANGE            -> (activePlugin.activePumpInternal as? PatchPump)?.let { pump ->
+                pump.requestPatchChange()
+                openPlugin(pump as PluginBase, navController, activePlugin)
+            }
+
             // Non-searchable types - listed explicitly so the compiler catches new enum values
             ElementType.QUICK_WIZARD,
             ElementType.SCENE,
@@ -185,6 +208,8 @@ class ElementNavigator(
             }
         }
     }
+
+    private fun openSourceApp(source: BgSource) = onOpenCgmApp(source.appPackages)
 }
 
 
@@ -220,9 +245,9 @@ fun ElementNavigator.handleQuickLaunchAction(action: QuickLaunchAction) {
             mainViewModel.requestProfileConfirmation(action.profileName, action.percentage, action.durationMinutes)
         }
 
-        is QuickLaunchAction.SceneAction       -> guarded(ElementType.SCENE.protection) {
-            mainViewModel.requestSceneConfirmation(action.sceneId)
-        }
+        // Not guarded here: the view model asks for protection itself, so the overview scenes sheet gets the
+        // same check. Guarding here too would ask twice when the protection timeout is 0.
+        is QuickLaunchAction.SceneAction       -> mainViewModel.requestSceneConfirmation(action.sceneId)
 
         is QuickLaunchAction.PluginAction      -> {
             val index = activePlugin.getPluginsList().indexOfFirst { it::class.simpleName == action.className }
@@ -245,11 +270,21 @@ fun ElementNavigator.handleNotificationAction(notificationId: NotificationId) {
         NotificationId.MASTER_PASSWORD_NOT_SET ->
             navController.navigate(AppRoute.PreferenceScreen.createRoute("protection", StringKey.ProtectionMasterPassword.key))
 
-        NotificationId.AAPS_DIR_NOT_SELECTED   -> onRequestDirectoryAccess()
+        // Both go to the same picker: one has never chosen a directory, the other chose one and lost
+        // the permission behind it. Re-granting is the same action in each case.
+        NotificationId.AAPS_DIR_NOT_SELECTED,
+        NotificationId.AAPS_DIR_ACCESS_LOST    -> onRequestDirectoryAccess()
 
         else                                   -> Unit
     }
 }
+
+/**
+ * From the line in the notification sheet: the local alert settings, with "Alert kinds" marked, where the user
+ * chooses Ring, Silent or Off for each kind (`_docs/ALARMS.md`, section 6).
+ */
+fun ElementNavigator.openAlertKinds() =
+    navController.navigate(AppRoute.PreferenceScreen.createRoute("alerts", UiIntentKey.AlertKinds.key))
 
 /**
  * A search result.

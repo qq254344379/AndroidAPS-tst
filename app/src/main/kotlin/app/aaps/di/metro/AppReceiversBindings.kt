@@ -1,15 +1,17 @@
 package app.aaps.di.metro
 
+import app.aaps.core.interfaces.di.FeatureMemberInjectors
+import app.aaps.implementation.alerts.AlertAnswerReceiver
+import app.aaps.implementation.alerts.AlertWakeReceiver
+import app.aaps.implementation.alerts.EatReminderReceiver
 import app.aaps.implementation.receivers.BTReceiver
 import app.aaps.implementation.receivers.ChargingStateReceiver
 import app.aaps.implementation.receivers.NetworkChangeReceiver
 import app.aaps.implementation.receivers.TimeDateOrTZChangeReceiver
 import app.aaps.persistentNotification.DummyService
 import app.aaps.receivers.AutoStartReceiver
-import app.aaps.receivers.CarbSuggestionReceiver
 import app.aaps.receivers.DataReceiver
 import app.aaps.receivers.SmsReceiver
-import app.aaps.core.interfaces.di.FeatureMemberInjectors
 import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.BindingContainer
 import dev.zacsweers.metro.ClassKey
@@ -32,6 +34,21 @@ import dev.zacsweers.metro.Provides
 @BindingContainer
 object AppReceiversBindings {
 
+    // Android builds this one from an exact alarm, so it must be in the map like the rest: a receiver converted to
+    // MetroBroadcastReceiver without an entry here dies with "No Metro binding for ..." when it fires (#5124).
+    @Provides
+    @FeatureMemberInjectors
+    @IntoMap
+    @ClassKey(AlertWakeReceiver::class)
+    fun bindAlertWakeReceiver(injector: MembersInjector<AlertWakeReceiver>): MembersInjector<*> = injector
+
+    // The "time to eat" alarm and its notification buttons - same story as the receiver above.
+    @Provides
+    @FeatureMemberInjectors
+    @IntoMap
+    @ClassKey(EatReminderReceiver::class)
+    fun bindEatReminderReceiver(injector: MembersInjector<EatReminderReceiver>): MembersInjector<*> = injector
+
     @Provides
     @FeatureMemberInjectors
     @IntoMap
@@ -50,11 +67,12 @@ object AppReceiversBindings {
     @ClassKey(BTReceiver::class)
     fun bindBTReceiver(injector: MembersInjector<BTReceiver>): MembersInjector<*> = injector
 
+    // Dismiss, Silence and the swipe of the system notification of an alert
     @Provides
     @FeatureMemberInjectors
     @IntoMap
-    @ClassKey(CarbSuggestionReceiver::class)
-    fun bindCarbSuggestionReceiver(injector: MembersInjector<CarbSuggestionReceiver>): MembersInjector<*> = injector
+    @ClassKey(AlertAnswerReceiver::class)
+    fun bindAlertAnswerReceiver(injector: MembersInjector<AlertAnswerReceiver>): MembersInjector<*> = injector
 
     @Provides
     @FeatureMemberInjectors

@@ -30,6 +30,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -41,12 +42,14 @@ import app.aaps.core.interfaces.utils.DateUtil
 import app.aaps.core.ui.compose.AapsCard
 import app.aaps.core.ui.compose.AapsSpacing
 import app.aaps.core.ui.compose.LocalDateUtil
+import app.aaps.core.ui.compose.stringResource
 import app.aaps.pump.common.defs.PumpHistoryEntryGroup
 import app.aaps.pump.common.defs.TempBasalPair
 import app.aaps.pump.omnipod.eros.R
 import app.aaps.pump.omnipod.eros.definition.PodHistoryEntryType
 import app.aaps.pump.omnipod.eros.history.database.ErosHistoryRecordEntity
 import app.aaps.pump.omnipod.eros.util.AapsOmnipodUtil
+import app.aaps.core.ui.R as CoreUiR
 
 @OptIn(ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
 @Composable
@@ -56,7 +59,7 @@ fun ErosPodHistoryScreen(
     profileUtil: ProfileUtil,
     aapsOmnipodUtil: AapsOmnipodUtil
 ) {
-    val groups = remember { PumpHistoryEntryGroup.getTranslatedList(rh) }
+    val groups = remember { PumpHistoryEntryGroup.groupsFor() }
     var selectedGroup by remember { mutableStateOf(PumpHistoryEntryGroup.All) }
 
     val filteredRecords by remember(records, selectedGroup) {
@@ -85,7 +88,7 @@ fun ErosPodHistoryScreen(
                 FilterChip(
                     selected = selectedGroup == group,
                     onClick = { selectedGroup = group },
-                    label = { Text(group.translated ?: "") }
+                    label = { Text(stringResource(group.text)) }
                 )
             }
         }
@@ -130,7 +133,7 @@ private fun ErosHistoryCard(
 ) {
     val entryType = PodHistoryEntryType.getByCode(record.podEntryTypeCode)
     ErosHistoryCardContent(
-        commandName = rh.gs(entryType.resourceId),
+        commandName = stringResource(entryType.resourceId),
         time = dateUtil.timeString(record.date),
         isSuccess = record.isSuccess,
         description = formatErosValue(record, entryType, rh, profileUtil, aapsOmnipodUtil)
@@ -157,7 +160,8 @@ internal fun ErosHistoryCardContent(
         ) {
             Icon(
                 imageVector = if (isSuccess) Icons.Filled.CheckCircle else Icons.Filled.Error,
-                contentDescription = null,
+                // Success or failure was only this icon and its colour. Read first in the row.
+                contentDescription = stringResource(if (isSuccess) CoreUiR.string.success else CoreUiR.string.error),
                 modifier = Modifier
                     .size(20.dp)
                     .padding(top = 2.dp),

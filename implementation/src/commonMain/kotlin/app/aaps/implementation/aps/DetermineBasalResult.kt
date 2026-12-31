@@ -1,9 +1,11 @@
 package app.aaps.implementation.aps
 
 import app.aaps.core.data.model.GV
+import app.aaps.core.data.model.RM
 import app.aaps.core.data.model.SourceSensor
 import app.aaps.core.data.model.TrendArrow
 import app.aaps.core.data.pump.defs.PumpDescription
+import app.aaps.core.interfaces.InterfacesStrings
 import app.aaps.core.interfaces.aps.APSResult
 import app.aaps.core.interfaces.aps.AutosensResult
 import app.aaps.core.interfaces.aps.CurrentTemp
@@ -16,6 +18,7 @@ import app.aaps.core.interfaces.aps.Predictions
 import app.aaps.core.interfaces.aps.RT
 import app.aaps.core.interfaces.constraints.Constraint
 import app.aaps.core.interfaces.constraints.ConstraintsChecker
+import app.aaps.core.interfaces.db.PersistenceLayer
 import app.aaps.core.interfaces.db.ProcessedTbrEbData
 import app.aaps.core.interfaces.insulin.ConcentrationHelper
 import app.aaps.core.interfaces.logging.AAPSLogger
@@ -34,17 +37,18 @@ import app.aaps.core.ui.CoreUiStrings
 import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.ContributesBinding
 import dev.zacsweers.metro.Inject
-import kotlin.math.abs
-import kotlin.math.max
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
+import kotlin.math.abs
+import kotlin.math.max
 import kotlin.time.Clock
 
 // Deliberately NOT @SingleIn: the @Binds this replaces had no scope. It is a result object, built
 // fresh for each call and handed back to the caller.
 @ContributesBinding(AppScope::class)
-class DetermineBasalResult @Inject constructor(
+@Inject
+class DetermineBasalResult(
     private val aapsLogger: AAPSLogger,
     private val fabricPrivacy: FabricPrivacy,
     private val constraintChecker: ConstraintsChecker,
@@ -56,7 +60,8 @@ class DetermineBasalResult @Inject constructor(
     private val decimalFormatter: DecimalFormatter,
     private val dateUtil: DateUtil,
     private val apsResultProvider: () -> APSResult,
-    private val ch: ConcentrationHelper
+    private val ch: ConcentrationHelper,
+    private val persistenceLayer: PersistenceLayer
 ) : APSResult {
 
     override var date: Long = 0
@@ -120,6 +125,11 @@ class DetermineBasalResult @Inject constructor(
         scriptDebug = result.consoleError
     }
 
+    // In SMB, AutoISF and AMA only the return of the CGM data checks comes before the result that sets
+    // eventualBG. Every later return, an abort on a non-finite value too, has it.
+    override val stoppedEarly: Boolean
+        get() = result.eventualBG == null
+
     override val carbsRequiredText: String
         get() = rh.gs(CoreUiStrings.carbsreq, carbsReq, carbsReqWithin)
 
@@ -133,13 +143,16 @@ class DetermineBasalResult @Inject constructor(
             else "${rh.gs(CoreUiStrings.rate_percent_duration, rate, rate / ch.fromPump(pump.baseBasalRate) * 100.0, duration)} "
 
             // smb
-            if (smb != 0.0) ret += "SMB: ${decimalFormatter.toPumpSupportedBolus(smb, activePlugin.activePump.pumpDescription.bolusStep)} "
+            if (smb != 0.0) {
+                val smbText = decimalFormatter.toPumpSupportedBolusWithUnits(smb, activePlugin.activePump.pumpDescription.bolusStep)
+                ret += "${rh.gs(InterfacesStrings.confirmation_line, rh.gs(CoreUiStrings.smb_shortname), smbText)} "
+            }
             if (isCarbsRequired) {
                 ret += "$carbsRequiredText "
             }
 
             // reason
-            ret += rh.gs(CoreUiStrings.reason) + ": " + reason
+            ret += rh.gs(InterfacesStrings.confirmation_line, rh.gs(CoreUiStrings.reason), reason)
             return ret
         }
         return if (isCarbsRequired) {
@@ -290,8 +303,10 @@ class DetermineBasalResult @Inject constructor(
 
     override suspend fun isChangeRequested(): Boolean {
         val closedLoopEnabled = constraintChecker.isClosedLoopAllowed()
+        // Closed loop can be allowed while the user has chosen open loop, so ask the running mode too (#5817)
+        val openLoop = persistenceLayer.getRunningModeActiveAt(dateUtil.now()).mode == RM.Mode.OPEN_LOOP
         // closed loop mode: handle change at driver level
-        if (closedLoopEnabled.value()) {
+        if (closedLoopEnabled.value() && !openLoop) {
             aapsLogger.debug(LTag.APS, "DEFAULT: Closed mode")
             return isTempBasalRequested || isBolusRequested
         }
@@ -325,8 +340,8 @@ class DetermineBasalResult @Inject constructor(
             }
             // always report high temp
             if (pump.pumpDescription.tempBasalStyle == PumpDescription.PERCENT) {
-                val pumpLimit = pump.pumpDescription.pumpType.tbrSettings()?.maxDose ?: 0.0
-                if (percent.toDouble() == pumpLimit) {
+                val pumpLimit = pump.pumpDescription.maxTempPercent
+                if (percent == pumpLimit) {
                     aapsLogger.debug(LTag.APS, "TRUE: Pump limit")
                     return true
                 }
@@ -361,7 +376,9 @@ class DetermineBasalResult @Inject constructor(
             }
             // always report high temp
             if (pump.pumpDescription.tempBasalStyle == PumpDescription.ABSOLUTE) {
-                val pumpLimit = pump.pumpDescription.pumpType.tbrSettings()?.maxDose ?: 0.0
+                // The description, not the pump type: a driver can change the limit (Medtronic sets the
+                // user's max basal), and through the concentration wrapper it is in insulin units like rate.
+                val pumpLimit = pump.pumpDescription.maxTempAbsolute
                 if (rate == pumpLimit) {
                     aapsLogger.debug(LTag.APS, "TRUE: Pump limit")
                     return true

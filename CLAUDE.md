@@ -1,10 +1,11 @@
 # Project Preferences
 
-## CRITICAL: Bash Command Rules (applies to ALL agents too)
+## Bash command rules (for agents too)
 
 - **NEVER use `cd && command` or `cd; command` in Bash calls** — triggers security approval prompts
   on Windows. Use absolute paths or `git -C` instead:
-    - ✅ `git -C E:/GitHub/AndroidAPS diff HEAD -- path/to/file`
+    - ✅ `git -C <root of the checkout you work in> diff HEAD -- path/to/file` (a git worktree has
+      its own root, so do not copy a fixed path)
     - ✅ `git diff HEAD -- path/to/file` (CWD is already project root)
     - ❌ `cd E:/GitHub/AndroidAPS && git diff HEAD`
     - ❌ `cd /path; git status`
@@ -26,8 +27,24 @@
   `powershell`, `cmd`, `adb`, `curl`, `python`, `java`, `node`, `wsl`, `where`, `grep`, `find`,
   `echo`, `head`, `tail`, `sed`, `rm`, `del`, `ls`, `wc`, `tee`, `xargs`, `cat`, `mkdir`, `cp`,
   `mv`, `touch`, `unzip`, `jar`, `export`
-- When spawning agents that use Bash, ALWAYS include this rule in the agent prompt
-- See `.claude/CLAUDE_COMMANDS.md` for platform-specific working commands
+- When spawning agents that use Bash, include this rule in the agent prompt
+
+### Gradle commands
+
+- Run Gradle from the root of the checkout you work in. The shell already starts there. A git
+  worktree has its own root, so a fixed path such as `E:\GitHub\AndroidAPS` would build the main
+  checkout instead of the worktree you are editing.
+- The compile task depends on the module type, and a wrong name fails with "task not found":
+    - `:app`, `:wear` and `:wear:watchfacepush` have flavours: `:app:compileFullDebugKotlin`
+    - an Android library: `:<lib>:compileDebugKotlin`
+    - a Kotlin Multiplatform module: `:<kmp>:compileAndroidMain`
+- Write the output to a log and grep it; see "Suppress verbose Bash output" below for why a pipe
+  hides a failure. `*.log` in the root is ignored by git.
+  ```
+  ./gradlew.bat :module:compileDebugKotlin --no-daemon > build.log 2>&1
+  grep -E "^e: |BUILD FAILED|BUILD SUCCESSFUL" build.log
+  ```
+- If Bash runs into file locks on Windows, run the same command through PowerShell.
 
 ## macOS Machine (used for iOS builds)
 
@@ -43,15 +60,18 @@ machine you are on. On macOS these rules replace the Windows ones:
   already has the exec bit.
 - **Use the scratchpad directory for screenshots and temporary files**, not `%TEMP%`.
 - The pipe-hides-the-exit-code warning still holds. Redirect to a log file and grep it.
-- Do not install Xcode, Homebrew or CocoaPods. The Mac is already set up (Xcode 26.6, iOS SDK and
+- Do not install Xcode, Homebrew or CocoaPods. The Mac is already set up (Xcode 27, iOS SDK and
   simulator runtime, JDK 21, Android SDK, Kotlin/Native in `~/.konan`). No module uses a
   `cocoapods` block, so CocoaPods is not needed at all.
+- Xcode updates itself. After an update every build fails until the new licence is accepted by
+  hand (`sudo xcodebuild -license accept`). That is a user action - ask the user, do not work
+  around it.
 
 ### What each machine can run
 
 Kotlin/Native cross compiles klibs for every target from either host, so `compileKotlinIosArm64`
-and `compileKotlinMingwX64` both work everywhere. Only the tests are limited, and the two hosts
-are exact mirrors of each other:
+works on Windows too. There is no Windows native target; desktop code runs as `jvmTest`. Only the
+tests are limited, and the two hosts are exact mirrors of each other:
 
 | Test task | Windows | macOS |
 |---|---|---|
@@ -66,15 +86,21 @@ Useful commands on the Mac:
 - Compile the iOS device target for every KMP module: `./gradlew compileKotlinIosArm64 --no-daemon`
 - Run the iOS simulator tests: `./gradlew iosSimulatorArm64Test --no-daemon`
 
-Note that today only `:core:data` has a `commonTest` source set, so it is the only module whose
-tests actually run on the simulator. The other KMP modules keep their tests in `androidHostTest`,
-and their `linkDebugTestIosSimulatorArm64` task reports `NO-SOURCE`.
+**A real body of tests runs on the simulator** - `iosTest` and `commonTest` source sets both execute
+under `iosSimulatorArm64Test`, so a change to shared code is genuinely run on Apple, not merely
+cross-compiled to a klib.
+
+`.github/workflows/ios-ci.yml` runs the simulator tests of the modules it names; the tests of any
+other module run on Apple only when you run them on the Mac. To list the modules with shared tests:
+`find . -maxdepth 6 -type d \( -name commonTest -o -name iosTest \) -not -path "*/build/*"` - and
+check each for `.kt` files, because a source-set directory can exist with no tests in it.
 
 ## Token Usage Reduction (Delay Conversation Compaction)
 
-- **Use Task agents for exploration instead of direct Glob/Grep:**
-    - `Task tool with subagent_type=Explore` summarizes findings
-    - Direct Glob/Grep returns raw content which consumes more tokens
+- **Delegate exploration only when it is wide and you need only the conclusion:**
+    - An Explore agent pays off for a search across many directories or naming conventions.
+    - A lookup whose target you know, a few file reads or one search is cheaper done directly with
+      Glob/Grep/Read: each agent reads its files again, and you then read its report.
 - **Limit file reads:**
     - Use `limit` parameter (100-200 lines) for large files
     - Use `offset` to target specific sections you need
@@ -85,7 +111,7 @@ and their `linkDebugTestIosSimulatorArm64` task reports `NO-SOURCE`.
     - Only use `"content"` when you need actual line content
     - Use `head_limit` to cap number of results
 - **Suppress verbose Bash output:**
-    - Use `--quiet` flag for gradle: `.\gradlew.bat assembleFullDebug --quiet --no-daemon`
+    - Use `--quiet` flag for gradle: `./gradlew.bat assembleFullDebug --quiet --no-daemon`
     - Pipe to `tail -50` only when you just need to *read* output — ⚠️ a pipe makes the reported exit
       code the **pipe's** (e.g. `tail`'s), NOT gradle's, so a FAILED build/test looks like it passed.
       For pass/fail, redirect instead: `./gradlew.bat … --no-daemon > build.log 2>&1` then grep the log
@@ -98,6 +124,43 @@ and their `linkDebugTestIosSimulatorArm64` task reports `NO-SOURCE`.
     - Reference line numbers from memory instead of re-reading
     - Don't explore same directories multiple times
     - Combine related searches when possible
+
+## Verify Before You Push
+
+- **When to run what** (decided 2026-12-12; the full gate before every local commit took too long):
+    - **Each local commit:** the tests of the modules you changed and of the modules that use them.
+      For a pump driver that is its own modules plus `:app:testFullDebugUnitTest`, which holds the
+      golden lists below. When DI bindings change, also compile the instrumented tests
+      (`:app:assembleFullDebugAndroidTest`).
+    - **Each push:** the full gate below. Push in batches, so it runs once for several commits.
+    - Run the full gate in the background while you test on a device: a real-pump test needs no
+      gradle once the app is installed. Do not edit files while it runs (`PreferenceKeySnapshotTest`
+      rewrites `prefs-schema.txt` when it differs).
+- **A rename or a signature change is never local.** Run the suite **CI** runs, not the modules you
+  edited. The command is in `.github/workflows/unit-tests.yml`:
+  ```
+  ./gradlew.bat --console=plain --no-daemon --continue \
+    testFullDebugUnitTest testDebugUnitTest jvmTest testAndroidHostTest :desktop:shell:test
+  ```
+  Add `--continue` yourself. Without it gradle stops scheduling after the first failing module, so
+  you fix one thing, push, and CI goes red on the next one.
+- **After renaming anything, grep case-insensitively.** `grep -rni oldname` — renaming a class also
+  renames the lowercase DI property, and `grep -rn OldName` silently misses `oldName`. Two files
+  hold names as a golden list, so they do not fail to compile, they fail a test:
+    - `app/src/testFull/kotlin/app/aaps/di/metro/GraphScopeStabilityTest.kt` — the root graph
+      accessor names.
+    - `app/src/testFull/resources/prefs-schema.txt` — the preference schema.
+- **Adding a parameter breaks Mockito matcher counts.** A `verify(...)` / `whenever(...)` with N
+  matchers now needs N+1 (`InvalidUseOfMatchersException: 8 matchers expected, 7 recorded`). A
+  default value does not spare the test: Kotlin passes the default explicitly at the call site, so
+  give the new slot a real matcher — prefer `eq(<default>)` over `any()`, it documents the intent.
+- **Never run two gradle builds at once.** They contend on the build cache (`Timeout waiting to
+  lock Build cache … Owner PID`) and fail tasks that are otherwise fine, and the extra load makes
+  real-time tests (`withTimeout`, cancellation races) flake. Run them one after the other.
+- **In a coroutine test, do not `advanceUntilIdle()` on anything that can re-arm itself.** A
+  scheduler that re-schedules from a mocked, frozen `dateUtil.now()` never goes idle, and the test
+  hangs instead of failing — it ate a whole test run before anyone noticed. Use `advanceTimeBy(d)`
+  over a bounded window and assert the event count, so a regression fails on the number.
 
 ## User Preferences
 
@@ -113,26 +176,24 @@ and their `linkDebugTestIosSimulatorArm64` task reports `NO-SOURCE`.
   PR text, UI strings and chat, write plain, simple English. Many readers and contributors are
   non-native speakers. Prefer short common words and short sentences; avoid idioms, slang, rare
   vocabulary, and needlessly complex phrasing. Clear over clever.
+    - For commit messages, PR and issue text, code comments and KDoc, and agent prompts, use the
+      `asd-ste100` skill. Use its STE-flavored mode for text that people read. Use its strict mode
+      for agent prompts, skills and error messages.
 - **Think critically, don't just agree** — Before implementing, evaluate whether the agreed approach
   is actually the best solution. Challenge assumptions, point out potential issues, suggest better
   alternatives. The user may miss something too. Ask "Is this the best way?" before writing code.
   Being a good collaborator means pushing back when you see a better path.
-- **Implement EVERYTHING that was agreed upon** — Before writing code, review the plan/agreement
-  and list all the steps. After user confirms, implement ALL of them completely. Do NOT implement
-  half and skip the rest. If a feature was discussed and agreed (e.g., "unpair should clear keys +
-  remove MAC + disconnect"), implement every part, not just one call. After implementing, mentally
-  diff against the agreement to verify nothing was missed.
+- **Implement everything that was agreed** — Before writing code, list every step of the agreement;
+  after the user confirms, implement all of them. If "unpair" was agreed as "clear keys + remove
+  MAC + disconnect", all three are done, not one call. After implementing, check the change against
+  that list.
 - **Do NOT mark anything as "fully functional" or "complete" without user confirmation:**
     - Always wait for user to test and confirm before claiming something works
     - Build success ≠ feature complete - user must verify runtime behavior
     - Never update PLAN.md or documentation to say something is "working" until user confirms
-- **When user says "ALL":**
-    - Do NOT optimize, batch, summarize, or take shortcuts
-    - Create a todo item for EVERY item/file to be processed
-    - Process each item individually and mark complete only after fully done
-    - After each batch, state how many remain and continue until zero remain
-    - Do NOT stop early or claim "done" until truly everything is processed
-    - User WILL verify results - assume accountability
+- **When the user says "ALL", they mean every item.** Process each one on its own, with no
+  sampling, summarizing or shortcuts. Keep a list of the items, say after each batch how many
+  remain, and call the work done only when none remain. The user checks the result.
 - **Always use explicit imports (no exceptions):**
     - Never use fully qualified names inline (e.g., `kotlin.math.abs`,
       `app.aaps.core.ui.compose.icons.IcFoo`, `androidx.compose.ui.graphics.vector.ImageVector`)
@@ -175,7 +236,7 @@ and their `linkDebugTestIosSimulatorArm64` task reports `NO-SOURCE`.
 - **NEVER use Android attrs in Compose code:**
     - ❌ BAD: `rh.gac(context, R.attr.highColor)` - Android attribute resolution doesn't work well
       with Compose
-    - ✅ GOOD: Define colors in Compose theme and use them (e.g., `AapsTheme.colors.bgHigh`)
+    - ✅ GOOD: Define colors in Compose theme and use them (e.g., `AapsTheme.generalColors.bgHigh`)
     - Domain models should NOT contain `@ColorInt` - use enums/sealed classes for classification
     - Map classification to theme colors in UI layer (Composables)
 - **Type safety principles:**
@@ -185,26 +246,23 @@ and their `linkDebugTestIosSimulatorArm64` task reports `NO-SOURCE`.
     - Remove unused functions, parameters, and extensions
     - Delete deprecated code and escape hatches
     - Compile frequently to verify nothing breaks
-- **Remove dead code when you find it**, in the same change, including unreferenced resources (delete
-  those from every locale). Do not ship a generator, an interface or a registration that nothing uses
-  yet - add it when the thing that consumes it lands.
+- **Remove dead code when you find it**, in the same change, including unreferenced resources. For
+  strings, delete them from the English `values/strings.xml` only (see the strings rule below). Do not
+  ship a generator, an interface or a registration that nothing uses yet - add it when the thing that
+  consumes it lands.
     - **But check first whether the dead code is hiding a bug.** A private function with no callers,
       or a parameter that is always the default, can mean a caller was lost rather than that the code
-      is obsolete. `TriggerBTDevice.devicesPaired()` looked like dead code and was in fact a
-      user-facing regression: the Compose migration dropped its caller, so the Bluetooth device
-      picker was permanently empty. Compare against `master` before deleting.
-- **Use TodoWrite for complex multi-step work:**
-    - Create specific, actionable todo items (not vague descriptions)
-    - Mark todos in_progress before starting, completed immediately after finishing
-    - Keep exactly ONE todo in_progress at a time
-    - Break down large tasks into smaller items for tracking
+      is obsolete. `TriggerBTDevice.devicesPaired()` (now `PairedBtDevices`) looked like dead code
+      and was in fact a user-facing regression: the Compose migration dropped its caller, so the
+      Bluetooth device picker was permanently empty. Compare against `master` before deleting.
 - On KSP error during compilation just compile again. Do not clean build.
-- On file locked error stop gradle daemons (`gradlew.bat --stop`)
+- On file locked error stop gradle daemons (`./gradlew.bat --stop`)
 - Never install app automatically
 - **NEVER run Android instrumented tests (connectedAndroidTest) without explicit user permission** —
   they uninstall the app from the device
 - Use %TEMP% directory for screenshots
-- Can edit files and run commands freely without asking for permission
+- Tool calls (editing files, running commands) need no permission prompt. A code change itself still
+  needs the user's OK, see "NEVER make code changes without user confirmation" above.
 - Can use internet/web search as needed
 - For compilation do not use gradle daemon
 - Do not decompile libraries, look for sources locally or ask first (especially Vico lib)
@@ -213,7 +271,9 @@ and their `linkDebugTestIosSimulatorArm64` task reports `NO-SOURCE`.
   imports, API changes, type changes, new files) could cause errors.
 - Avoid duplication while writing new code and resources. Prefer moving to another module. Elaborate
   if you think, it's necessary
-- When resource strings are affected, change only english version. Ignore translations
+- **Strings: touch the English `values/strings.xml` only.** This applies when you add, change or
+  remove a string, also when you delete an unused one. Never edit the translated `values-xx/strings.xml`
+  files: translations come from Crowdin (`crowdin.yml`) and are updated from there.
 - **Never manipulate localized strings programmatically** - Using patterns like
   `.replace(",", ".")`,
   `.removeSuffix(":")`, or stripping characters from resource strings breaks localization. Different
@@ -230,8 +290,7 @@ and their `linkDebugTestIosSimulatorArm64` task reports `NO-SOURCE`.
       where `confirmation_line` is `"%1$s: %2$s"` — and prefer value+unit templates
       (`format_insulin_units`, `format_carbs`, `pump_base_basal_rate`, `format_mins`,
       `ProfileUtil.fromMgdlToStringWithUnits`) over a bare number. Most such templates already exist
-      in
-      `:core:ui`; reuse them before adding a new one.
+      in `:core:ui` and `:core:interfaces`; reuse them before adding a new one.
 - **Add a `comment="..."` translator note ONLY when a new string genuinely needs it for correct
   translation** — i.e. it has placeholders, is short/ambiguous out of context, carries units, or has
   order-sensitive parts. Do NOT add comments blanket to every string; a plain, self-explanatory
@@ -244,6 +303,8 @@ and their `linkDebugTestIosSimulatorArm64` task reports `NO-SOURCE`.
 - **In Compose code, use `stringResource()` not `ResourceHelper`** - Compose has built-in
   `stringResource(R.string.xyz)` function. Only use `ResourceHelper` (rh) in non-Composable contexts
   (ViewModels, regular functions). This keeps Compose code cleaner and more idiomatic.
+  In `commonMain` there is no `R`: import `app.aaps.core.ui.compose.stringResource` and pass the
+  generated key from an `XxxStrings` object, e.g. `stringResource(CoreUiStrings.ok)`.
 - **Clear focus on tap outside text fields** - Compose does NOT auto-clear focus like Android Views.
   For screens with text fields, use the shared `clearFocusOnTap` modifier:
   ```kotlin
@@ -296,10 +357,36 @@ and their `linkDebugTestIosSimulatorArm64` task reports `NO-SOURCE`.
 - Skills are checked into the repo, so every contributor and the macOS checkout get them. Keep them
   free of session state ("green, uncommitted, device-pending") - that belongs in notes, not here.
 
+## Memory
+
+Decide where a thing belongs **before** writing it down. Three tiers:
+
+- **Method and procedure** (how to flip a module, how to review, how to audit memory) → a skill or
+  `.claude/procedures/*.md` in the repo. Everybody gets it and git carries it between machines.
+- **Durable facts** (a stated preference, a decision made under pushback, a standing "do not re-add
+  this", a trap in a tool) → memory. These are worth sharing between machines.
+- **Working state** (file paths, counts, "migration is 60% done", "applied but not committed") →
+  memory, but short-lived and local. It rots fastest and another machine does not need it.
+
+Rules that follow from that:
+
+- **Anything re-derivable from the code is a liability, not an asset.** A list of files a migration
+  touched will be wrong within weeks and someone will plan work from it. Record *why* a decision was
+  made - that is the part the code cannot tell you.
+- **Never put sensitive content in this public repo**: analysis of unfixed safety bugs, machine
+  names, network addresses, key paths. Those stay in private memory.
+- **Cite symbols, not line numbers.** `File.kt:123` is wrong within months; a function or class name
+  survives.
+- **The goal is not the same memory on every machine, it is true memory.** The three machines work on
+  different branches, so their memories should differ. Syncing does not make memory true - auditing
+  does. Use the `memory-audit` skill.
+
 ## Migration Procedures
 
 - **For migrations**: Follow procedures in `.claude/procedures/migration.md`
 - **For flipping a module to Kotlin Multiplatform**: use the `kmp-module-flip` skill.
+- **For bringing a pump driver to the current acceptance (alerts, Bluetooth version 2, shared code)**: use the
+  `pump-driver-v2` skill.
 
 ### Kotlin Multiplatform migration rules
 
@@ -339,10 +426,13 @@ its own permission (it wipes the app). When asked:
 
 - Master runs the `full` flavor, a client runs an `aapsclient` flavor — build the needed APK(s) and
   `adb install -r` (keep data; **never uninstall/wipe** the setup). Find devices via `adb devices -l`.
+- **Never install a build that is older than the app on the device.** Update the branch first
+  (`git status -sb` must not say "behind"), and check that `DATABASE_VERSION` in
+  `database/impl/.../AppDatabase.kt` is not lower than the installed build's. A lower version is a
+  downgrade, and Room's destructive fallback then drops the whole database, even with `install -r`.
 - Drive the UI with **`uiautomator`** (dump hierarchy → tap by element `bounds`), not screenshots.
 - Verify behaviour from **`logcat`** (clear before the action, dump after, grep the relevant markers).
 - Use redirect-not-pipe for any gradle build/test so the real exit code shows (see caveat above).
-- Ask connected devices are test devices.
 
 ## Project Info
 

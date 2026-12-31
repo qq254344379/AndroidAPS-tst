@@ -11,6 +11,8 @@ import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import platform.Foundation.NSNotificationCenter
+import platform.Foundation.NSOperationQueue
 import platform.Network.nw_interface_type_cellular
 import platform.Network.nw_interface_type_wifi
 import platform.Network.nw_interface_type_wired
@@ -22,8 +24,6 @@ import platform.Network.nw_path_monitor_set_update_handler
 import platform.Network.nw_path_monitor_start
 import platform.Network.nw_path_status_satisfied
 import platform.Network.nw_path_uses_interface_type
-import platform.Foundation.NSNotificationCenter
-import platform.Foundation.NSOperationQueue
 import platform.UIKit.UIDevice
 import platform.UIKit.UIDeviceBatteryLevelDidChangeNotification
 import platform.UIKit.UIDeviceBatteryState
@@ -55,7 +55,8 @@ import platform.darwin.dispatch_get_main_queue
 @OptIn(ExperimentalForeignApi::class)
 @SingleIn(AppScope::class)
 @ContributesBinding(AppScope::class)
-class IosReceiverStatusStore @Inject constructor(
+@Inject
+class IosReceiverStatusStore(
     private val aapsLogger: AAPSLogger
 ) : ReceiverStatusStore {
 
@@ -66,10 +67,10 @@ class IosReceiverStatusStore @Inject constructor(
     override val chargingStatusFlow: StateFlow<ReceiverStatusStore.ChargingStatus?> = _chargingStatusFlow.asStateFlow()
 
     /**
-     * Started on first use rather than in the constructor.
+     * Started by [startNetworkWatch] when the app starts, not in the constructor.
      *
-     * Building the graph must not start a network monitor or switch on battery polling; nothing
-     * needs either until something actually asks about connectivity.
+     * Building the graph must not start a network monitor or switch on battery polling: the probe
+     * graphs and the unit tests build it too, with no app around them.
      */
     private val monitor by lazy {
         nw_path_monitor_create()?.also { created ->
@@ -81,6 +82,9 @@ class IosReceiverStatusStore @Inject constructor(
                     // No public API for either. See the class docs - roaming in particular has a cost.
                     vpnConnected = false,
                     ssid = "",
+                    // Not "we did not get a name this time" - nothing here can ever produce one.
+                    // See NetworkStatus.ssidReadable for what that changes.
+                    ssidReadable = false,
                     roaming = false,
                     metered = nw_path_is_expensive(path)
                 )
@@ -101,6 +105,17 @@ class IosReceiverStatusStore @Inject constructor(
 
     override fun updateNetworkStatus() {
         // Touching the monitor starts it; after that the handler keeps the flow current on its own.
+        monitor
+    }
+
+    /**
+     * Starts the network monitor, the way Android registers its network receiver at start.
+     *
+     * Waiting for the first question is too late. The monitor gives its first answer a moment after it
+     * starts, so whatever asked first was told "unknown": the first tap on an objective's Start always
+     * said "Not connected to the internet". In a full app with no Nightscout, nothing else asks first.
+     */
+    fun startNetworkWatch() {
         monitor
     }
 

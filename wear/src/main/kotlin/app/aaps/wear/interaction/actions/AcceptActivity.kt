@@ -5,6 +5,7 @@ import android.os.Bundle
 import android.os.VibrationEffect
 import android.os.Vibrator
 import androidx.activity.compose.setContent
+import androidx.appcompat.app.AppCompatActivity
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -58,13 +59,12 @@ import app.aaps.wear.R
 import app.aaps.wear.comm.DataLayerListenerServiceWear
 import app.aaps.wear.comm.IntentCancelNotification
 import app.aaps.wear.comm.IntentWearToMobile
-import app.aaps.wear.di.WearMetroActivity
+import app.aaps.wear.comm.PHONE_ANSWER_SLOW
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
-import androidx.appcompat.app.AppCompatActivity
 
 /**
  * Two-page confirmation screen for an action authored on (or relayed by) the master.
@@ -74,10 +74,13 @@ import androidx.appcompat.app.AppCompatActivity
  * message. Page 1 is the confirm page: a single ✓ that fires [confirm] once. An error with no lines collapses
  * to a single (message-only) page.
  *
- * deferConfirm → spinner contract: when [deferConfirm] is set the commit is a CLIENT→master round-trip, so ✓
- * must NOT flash a local success animation. Instead it shows the [ContactingMasterActivity] spinner and waits
+ * deferConfirm → spinner contract: when [deferConfirm] is set the phone answers the ✓ (on a master when it took
+ * the command, on a CLIENT after the round-trip to its master), so ✓ must NOT flash a local success animation.
+ * Instead this screen stays up, with the ✓ off, and waits
  * for the real terminal (a [app.aaps.core.interfaces.rx.weardata.EventData.RemoteDelivered] success or an error
- * [app.aaps.core.interfaces.rx.weardata.EventData.ConfirmAction]), both of which dismiss the spinner.
+ * [app.aaps.core.interfaces.rx.weardata.EventData.ConfirmAction]). A fast answer comes while the screen is still
+ * up, so the wearer sees no spinner. After [PHONE_ANSWER_SLOW], or when the screen goes away, the
+ * [ContactingMasterActivity] spinner takes over the wait.
  *
  * Dismiss behaviour: non-wizard flows finish immediately on [onPause] (screen off / navigated away); wizard flows
  * instead start a 30s grace-period job so a brief wrist-down doesn't destroy the result — cancelled by [onResume].
@@ -91,6 +94,10 @@ class AcceptActivity : AppCompatActivity() {
     private var isWizardFlow = false
     private var screenOffJob: Job? = null
 
+    /** True after the ✓ while this screen stays up and waits for the phone's answer. Change it only in [waitLock]. */
+    @Volatile private var waitsForPhone = false
+    private var slowAnswerJob: Job? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         // This confirm/error screen IS the resolved terminal of any in-flight prepare round-trip → dismiss its spinner.
@@ -99,7 +106,7 @@ class AcceptActivity : AppCompatActivity() {
         val extras = intent.extras
         val message = extras?.getString(DataLayerListenerServiceWear.KEY_MESSAGE, "") ?: ""
         actionKey = extras?.getString(DataLayerListenerServiceWear.KEY_ACTION_DATA, "") ?: ""
-        // CLIENT relay: the commit is a master round-trip → don't flash local success on ✓; show the spinner + wait.
+        // The phone answers the ✓ → don't flash local success on ✓; show the spinner + wait.
         deferConfirm = extras?.getBoolean(DataLayerListenerServiceWear.KEY_DEFER_CONFIRM, false) ?: false
 
         // Master-authored confirmation rows (role name + text), rendered verbatim. Non-empty for bolus / eCarbs.
@@ -147,7 +154,7 @@ class AcceptActivity : AppCompatActivity() {
                 val correctionU = if (correctionSteps == 0) 0.0 else correctionSteps * (wizardDetail?.bolusStep ?: 0.0)
                 val adjustedTotal = wizardDetail?.let { (it.unclampedInsulin + correctionU).coerceAtLeast(0.0) }
                 // Swipe to confirm is only meaningful when there is insulin or carbs to deliver.
-                val canConfirm = adjustedTotal == null || adjustedTotal > 0.0 || (wizardDetail!!.carbs > 0)
+                val canConfirm = adjustedTotal == null || adjustedTotal > 0.0 || (wizardDetail.carbs > 0)
                 val pagerState = rememberPagerState(pageCount = { if (isError && !hasLines) 1 else if (canConfirm) 2 else 1 })
 
                 if (wizardDetail == null) LaunchedEffect(Unit) {
@@ -159,7 +166,10 @@ class AcceptActivity : AppCompatActivity() {
                     HorizontalPager(state = pagerState) { page ->
                         when (page) {
                             0 -> if (wizardDetail != null) {
-                                WizardDetailPage(wizardDetail, correctionSteps) { correctionSteps = it }
+                                // The other lines repeat what the detail page shows. A warning is the one thing the
+                                // page would otherwise drop, e.g. a dose capped to the max bolus.
+                                val warnings = lines.filter { (role, _) -> role == "WARNING" }.map { (_, text) -> text }
+                                WizardDetailPage(wizardDetail, correctionSteps, warnings) { correctionSteps = it }
                             } else {
                                 val curvedTitle = if (hasLines) title.ifEmpty { null } else null
                                 Box(modifier = Modifier.fillMaxSize()) {
@@ -241,6 +251,7 @@ class AcceptActivity : AppCompatActivity() {
                                 enabled = !confirmationSent,
                                 totalInsulin = wizardDetail?.let { (it.unclampedInsulin + correctionU).coerceAtLeast(0.0) },
                                 carbs = wizardDetail?.carbs,
+                                eCarbs = wizardDetail?.eCarbsGrams ?: 0,
                                 onConfirm = { confirmationSent = true; confirm(correctionU) },
                             )
                         }
@@ -258,6 +269,9 @@ class AcceptActivity : AppCompatActivity() {
 
     override fun onPause() {
         super.onPause()
+        // The screen goes away during the wait after the ✓ (screen off, another screen on top): the spinner goes on
+        showSpinnerAndClose()
+        if (isFinishing) return
         if (isWizardFlow) {
             screenOffJob?.cancel()
             screenOffJob = lifecycleScope.launch {
@@ -287,27 +301,85 @@ class AcceptActivity : AppCompatActivity() {
         val key = if (correctionU != 0.0 && wizardBolusId != null)
             EventData.ActionWizardConfirmed(wizardBolusId!!, correctionU).serialize()
         else actionKey
+        // Before the send: the answer must find this screen, also when it comes at once
+        if (deferConfirm) synchronized(waitLock) {
+            waitsForPhone = true
+            waiting = this
+        }
         if (key.isNotEmpty()) startService(IntentWearToMobile(this, key))
         startForegroundService(IntentCancelNotification(this))
         if (deferConfirm) {
-            // CLIENT relay: the commit is a master round-trip in flight — do NOT show a (false) success animation.
-            // Show the "contacting master" spinner; the real terminal arrives as RemoteDelivered (→ success) or an
-            // error ConfirmAction, both of which dismiss the spinner.
-            ContactingMasterActivity.show(this)
-        } else {
-            startActivity(
-                Intent(this, ConfirmationActivity::class.java).apply {
-                    putExtra(ConfirmationActivity.EXTRA_ANIMATION_TYPE, ConfirmationActivity.SUCCESS_ANIMATION)
-                    putExtra(ConfirmationActivity.EXTRA_MESSAGE, getString(R.string.wizard_confirmation_sent))
-                }
-            )
+            // The ✓ is on its way to the phone (and, on a CLIENT, on to the master) — do NOT show a (false) success
+            // animation. The real terminal arrives as RemoteDelivered (→ success) or an error ConfirmAction. This
+            // screen stays up for a moment, with the ✓ off: a fast answer then needs no spinner in between, and the
+            // wearer does not see an empty moment after the tap. [phoneAnswered] closes the screen.
+            slowAnswerJob = lifecycleScope.launch {
+                delay(PHONE_ANSWER_SLOW)
+                showSpinnerAndClose()
+            }
+            return
         }
+        startActivity(
+            Intent(this, ConfirmationActivity::class.java).apply {
+                putExtra(ConfirmationActivity.EXTRA_ANIMATION_TYPE, ConfirmationActivity.SUCCESS_ANIMATION)
+                putExtra(ConfirmationActivity.EXTRA_MESSAGE, getString(R.string.wizard_confirmation_sent))
+            }
+        )
         finish()
+    }
+
+    /**
+     * Ends the wait of this screen after its ✓ and gives it to the [ContactingMasterActivity] spinner, which has the
+     * time limit. Does nothing when the screen does not wait, also when the answer came at this moment.
+     */
+    private fun showSpinnerAndClose() {
+        // In the lock: an answer that comes now must dismiss the spinner after it is shown, not before
+        synchronized(waitLock) {
+            if (!waitsForPhone) return
+            waitsForPhone = false
+            if (waiting === this) waiting = null
+            ContactingMasterActivity.show(this)
+        }
+        slowAnswerJob?.cancel()
+        finish()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        synchronized(waitLock) { if (waiting === this) waiting = null }
+    }
+
+    companion object {
+
+        private val waitLock = Any()
+
+        /** The screen that stays up after its ✓ and waits for the phone's answer, or null. */
+        private var waiting: AcceptActivity? = null
+
+        /** True while a confirm screen stays up after its ✓ and waits for the phone's answer. */
+        fun waitsForPhone(): Boolean = synchronized(waitLock) { waiting != null }
+
+        /**
+         * The phone answered a ✓: closes the confirm screen that waits for that answer. The caller then shows the
+         * success or the error. Does nothing when no screen waits, so it is safe to call for every answer.
+         */
+        fun phoneAnswered() {
+            val activity = synchronized(waitLock) {
+                waiting?.also {
+                    it.waitsForPhone = false
+                    waiting = null
+                }
+            } ?: return
+            activity.runOnUiThread {
+                activity.slowAnswerJob?.cancel()
+                activity.finish()
+            }
+        }
     }
 }
 
 @Composable
-private fun WizardConfirmPage(enabled: Boolean, totalInsulin: Double?, carbs: Int?, onConfirm: () -> Unit) {
+private fun WizardConfirmPage(enabled: Boolean, totalInsulin: Double?, carbs: Int?, eCarbs: Int, onConfirm: () -> Unit) {
     val haptic = LocalHapticFeedback.current
     val fmt = remember { NumberFormat.DECIMAL_2 }
     Column(
@@ -337,7 +409,8 @@ private fun WizardConfirmPage(enabled: Boolean, totalInsulin: Double?, carbs: In
             Icon(
                 painter = painterResource(R.drawable.ic_confirm),
                 contentDescription = stringResource(R.string.confirm),
-                tint = ConfirmGreen,
+                // Dimmed after the tap: the screen can stay up for a moment while the watch waits for the phone
+                tint = confirmTint(tapped = !enabled),
                 modifier = Modifier.fillMaxSize(),
             )
         }
@@ -350,9 +423,10 @@ private fun WizardConfirmPage(enabled: Boolean, totalInsulin: Double?, carbs: In
                 fontWeight = FontWeight.Bold,
             )
         }
-        if (carbs != null && carbs > 0) {
+        if (carbs != null && (carbs > 0 || eCarbs > 0)) {
+            // "52+22 g" when part of the meal goes in as eCarbs, same as the request page and the phone.
             Text(
-                text = stringResource(R.string.wizard_carbs_short, carbs),
+                text = if (eCarbs > 0) stringResource(R.string.wizard_carbs_split, carbs, eCarbs) else stringResource(R.string.wizard_carbs_short, carbs),
                 color = CarbsOrange,
                 fontSize = 12.sp,
             )
@@ -360,8 +434,9 @@ private fun WizardConfirmPage(enabled: Boolean, totalInsulin: Double?, carbs: In
     }
 }
 
+/** [warnings] are the master's warning lines, already localized, shown under the total so a capped dose is not taken for the calculated one. */
 @Composable
-private fun WizardDetailPage(detail: EventData.WizardDetail, correctionSteps: Int, onCorrectionStepsChange: (Int) -> Unit) {
+private fun WizardDetailPage(detail: EventData.WizardDetail, correctionSteps: Int, warnings: List<String>, onCorrectionStepsChange: (Int) -> Unit) {
     val fmt2 = remember { NumberFormat.DECIMAL_2 }
     val fmt1 = remember { NumberFormat.DECIMAL_1 }
     val haptic = LocalHapticFeedback.current
@@ -404,12 +479,17 @@ private fun WizardDetailPage(detail: EventData.WizardDetail, correctionSteps: In
     var isExpanded by remember { mutableStateOf(false) }
     val scrollState = rememberScrollState()
 
+    // Scrolls in both states: a warning line under the total makes the summary card taller, and the
+    // "New IOB" line of the collapsed calculation card then sits under the round edge of the screen.
+    // The big bottom margin is what makes that case scrollable. Without a warning the closed page
+    // fits, and the margin would only add an empty scroll, so it stays small there.
+    val bottomPadding = if (isExpanded || warnings.isNotEmpty()) 36.dp else 10.dp
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .let { if (isExpanded) it.verticalScroll(scrollState) else it }
+            .verticalScroll(scrollState)
             .padding(horizontal = 10.dp)
-            .padding(top = 10.dp, bottom = if (isExpanded) 36.dp else 10.dp),
+            .padding(top = 10.dp, bottom = bottomPadding),
         verticalArrangement = Arrangement.spacedBy(4.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
@@ -500,7 +580,7 @@ private fun WizardDetailPage(detail: EventData.WizardDetail, correctionSteps: In
                 if (correctionSteps != 0 && detail.carbs == 0) {
                     val corrSign = if (correctionU > 0) "+" else ""
                     Text(
-                        text = "$corrSign${fmt2.format(correctionU)} ${stringResource(R.string.insulin_unit_short)}",
+                        text = stringResource(R.string.wizard_insulin_format, "$corrSign${fmt2.format(correctionU)}"),
                         color = InsulinBlue,
                         fontSize = 12.sp,
                         textAlign = TextAlign.Center,
@@ -535,7 +615,7 @@ private fun WizardDetailPage(detail: EventData.WizardDetail, correctionSteps: In
                             Spacer(Modifier.width(3.dp))
                             Text(text = "(", color = WearSecondaryText, fontSize = carbsFontSize)
                             Text(
-                                text = "$corrSign${fmt2.format(correctionU)} ${stringResource(R.string.insulin_unit_short)}",
+                                text = stringResource(R.string.wizard_insulin_format, "$corrSign${fmt2.format(correctionU)}"),
                                 color = InsulinBlue,
                                 fontSize = carbsFontSize,
                                 fontWeight = FontWeight.Bold,
@@ -549,6 +629,16 @@ private fun WizardDetailPage(detail: EventData.WizardDetail, correctionSteps: In
                         text = stringResource(R.string.wizard_result_ecarbs, detail.eCarbsGrams, detail.eCarbsDurationHours, detail.eCarbsDelayMinutes),
                         color = CarbsOrange,
                         fontSize = carbsFontSize,
+                        fontWeight = FontWeight.Bold,
+                        textAlign = TextAlign.Center,
+                    )
+                }
+                // Same amber as the warning rows of the lines screen, so a capped dose reads the same on both.
+                warnings.forEach { warning ->
+                    Text(
+                        text = warning,
+                        color = WearWarningAmber,
+                        fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
                         textAlign = TextAlign.Center,
                     )
@@ -629,7 +719,7 @@ private fun WizardDetailPage(detail: EventData.WizardDetail, correctionSteps: In
                         val hasIob = totalIob != null && totalIob != 0.0
                         if (hasIob || correctionU != 0.0) {
                             WizardDetailDivider()
-                            if (hasIob) WizardDetailRow(stringResource(R.string.wizard_result_iob), -totalIob!!, fmt2)
+                            if (hasIob) WizardDetailRow(stringResource(R.string.wizard_result_iob), -totalIob, fmt2)
                             if (correctionU != 0.0) WizardDetailRow(stringResource(R.string.wizard_result_correction), correctionU, fmt2)
                         }
                         WizardDetailDivider()
@@ -663,7 +753,7 @@ private fun WizardDetailRow(label: String, value: Double, fmt: NumberFormat) {
         Spacer(Modifier.width(6.dp))
         Text(text = label, color = WearSecondaryText, fontSize = 11.sp, modifier = Modifier.weight(1f))
         Text(
-            text = "$sign${fmt.format(value)} ${stringResource(R.string.insulin_unit_short)}",
+            text = stringResource(R.string.wizard_insulin_format, "$sign${fmt.format(value)}"),
             color = valueColor,
             fontSize = 11.sp,
         )

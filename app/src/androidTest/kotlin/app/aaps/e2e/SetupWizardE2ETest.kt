@@ -1,6 +1,5 @@
 package app.aaps.e2e
 
-import android.content.Context
 import android.os.SystemClock
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -12,25 +11,21 @@ import androidx.test.uiautomator.StaleObjectException
 import androidx.test.uiautomator.UiDevice
 import androidx.test.uiautomator.UiObject2
 import androidx.test.uiautomator.Until
-import app.aaps.di.ResetGraphRule
-import app.aaps.di.testGraphs
 import app.aaps.ComposeMainActivity
 import app.aaps.core.interfaces.configuration.Config
-import app.aaps.core.interfaces.configuration.ConfigBuilder
-import app.aaps.core.interfaces.plugin.PluginBase
 import app.aaps.core.keys.BooleanNonKey
-import app.aaps.core.keys.interfaces.Preferences
-import app.aaps.implementation.plugin.PluginStore
-import app.aaps.plugins.aps.utils.StaticInjector
-import app.aaps.plugins.constraints.objectives.ObjectivesPlugin
+import app.aaps.di.ResetGraphRule
+import app.aaps.di.testGraphs
+import app.aaps.core.data.model.CarbsType
 import org.junit.After
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.RuleChain
 import org.junit.runner.RunWith
-import java.io.File
 import java.util.regex.Pattern
+import app.aaps.core.ui.R as CoreUiR
+import app.aaps.ui.R as UiR
 
 /**
  * **In-process** end-to-end UI test: drives a fresh AAPS setup wizard all the way to a running,
@@ -98,7 +93,7 @@ class SetupWizardE2ETest {
         // Start logcat fresh so the DB-insert assertions only match THIS run's records.
         device.executeShellCommand("logcat -c")
         // Grant notifications up-front so the wizard's permission step is a no-op.
-        runCatching {
+        val _ = runCatching {
             instrumentation.uiAutomation.grantRuntimePermission(PKG, "android.permission.POST_NOTIFICATIONS")
         }
     }
@@ -211,9 +206,9 @@ class SetupWizardE2ETest {
         tapNext("Client control")
 
         // 7b. Client control (master ↔ client pairing) — skip
-        tapNext("Name")
+        tapNext("Who is using this phone?")
 
-        // 8. Patient name — skip
+        // 8. Instance name — skip
         tapNext("Patient type")
 
         // 9. Patient type / safety limits
@@ -339,7 +334,7 @@ class SetupWizardE2ETest {
     /** Manage → Insulin: the insulin-management screen (carousel + nickname/peak/DIA editors). */
     private fun visitInsulinManagement() {
         openVia("Manage", expect = "Site Rotation")    // open the Manage sheet (distinctive marker)
-        openVia("Insulin", expect = "Add new insulin") // → insulin management screen
+        openVia("Insulin settings", expect = "Add new insulin") // → insulin management screen
         returnToOverview()
     }
 
@@ -376,10 +371,10 @@ class SetupWizardE2ETest {
         assertVisible("Sick Day")                            // the created scene row
 
         // Activate: the card's Activate (Play) icon → confirmation dialog → Activate.
-        click("Activate")                                    // Play IconButton (content-desc)
+        click("Activate: Sick Day")                          // Play IconButton (content-desc names its scene)
         assertTextContains("Activate scene")                 // SceneActivationDialog title
         click("Activate")                                    // dialog confirm button (text)
-        assertVisible("End Scene")                           // card now active
+        assertVisible("End Scene: Sick Day")                 // card now active (Stop IconButton content-desc)
 
         // The overview renders ActiveSceneBanner while a scene is active — return there so the banner
         // (scene name, remaining time, progress, End button) is exercised, then end it from the banner.
@@ -400,11 +395,31 @@ class SetupWizardE2ETest {
     /** Treatments → Bolus wizard: open the calculator, add a quick-carb preset, then CANCEL (no delivery). */
     private fun openAndCancelBolusWizard() {
         openVia("Treatments", expect = "Bolus wizard")
-        openVia("Bolus wizard", expect = "Correction") // → wizard dialog (calculator)
-        click("CAKE")                                  // a quick-carb preset → exercises the calculation
+        openVia("Bolus wizard", expect = correctionHeader()) // → wizard dialog (calculator)
+        click(cakeCarbsTypeLabel())                    // a quick-carb preset → exercises the calculation
         device.waitForIdle(IDLE_MS)
         click("Close")                                 // dismiss WITHOUT delivering — the cancel path
         returnToOverview()
+    }
+
+    /**
+     * The correction row opens closed, and a closed row shows its label with a colon ("Correction:"). Built from the
+     * same resources the row uses, so the test follows the real text.
+     */
+    private fun correctionHeader(): String = with(instrumentation.targetContext) {
+        getString(CoreUiR.string.label_with_colon, getString(CoreUiR.string.wizard_correction))
+    }
+
+    /**
+     * The CAKE carbs-type button's description. It was the enum name "CAKE"; it now says what the
+     * choice does to the carbs, built from the same resource and numbers the dialog uses, so a
+     * rewording of that string cannot break this test.
+     */
+    private fun cakeCarbsTypeLabel(): String = with(CarbsType.CAKE) {
+        instrumentation.targetContext.getString(
+            UiR.string.wizard_carbs_type_desc,
+            100 - carbsPercent, eCarbsPercent, eCarbsDelayMinutes, eCarbsDurationHours
+        )
     }
 
     /**
@@ -414,9 +429,9 @@ class SetupWizardE2ETest {
     private fun visitPreferences() {
         openVia("Settings", expect = "Protection")     // toolbar Settings (desc) → all-preferences screen
         repeat(PREF_SWEEPS) {
-            runCatching { device.findObject(byDesc("Expand"))?.click() } // expand the topmost collapsed category
+            val _ = runCatching { device.findObject(byDesc("Expand"))?.click() } // expand the topmost collapsed category
             device.waitForIdle(IDLE_MS)
-            runCatching { device.findObject(By.scrollable(true))?.scroll(Direction.DOWN, 0.6f) } // reveal the next
+            val _ = runCatching { device.findObject(By.scrollable(true))?.scroll(Direction.DOWN, 0.6f) } // reveal the next
             device.waitForIdle(IDLE_MS)
         }
         returnToOverview()
@@ -520,7 +535,7 @@ class SetupWizardE2ETest {
     /** Clicks [label], retrying until [appears] is visible — for occasionally-flaky open transitions. */
     private fun clickUntilVisible(label: String, appears: BySelector, attempts: Int = 3) {
         repeat(attempts) {
-            runCatching { click(label) } // tolerate a stale-exhausted click; the loop retries the open
+            val _ = runCatching { click(label) } // tolerate a stale-exhausted click; the loop retries the open
             if (device.wait(Until.findObject(appears), STEP_TIMEOUT) != null) return
         }
         error("'$appears' never appeared after $attempts clicks on '$label'")
@@ -655,9 +670,9 @@ class SetupWizardE2ETest {
         error("Expected at least $count EditText fields")
     }
 
-    /** AAPS re-shows a "Permissions required" bottom sheet on resume until the directory is granted. */
+    /** AAPS re-shows a "Permissions required" bottom sheet on resume until the directory is granted. Back, see [modalSheetIsUp]. */
     private fun dismissBlockingSheetIfPresent() {
-        device.findObject(byDesc("Close sheet"))?.click()
+        if (device.modalSheetIsUp()) device.pressBack()
     }
 
     /**
@@ -688,7 +703,7 @@ class SetupWizardE2ETest {
 
     /** Logs every on-screen text/content-desc under [tag] (chunked; logcat truncates long lines). */
     private fun logScreen(tag: String) {
-        runCatching {
+        val _ = runCatching {
             val items = device.findObjects(By.pkg(PKG)).mapNotNull { o ->
                 val txt = runCatching { o.text }.getOrNull()?.takeIf { it.isNotBlank() }
                 val desc = runCatching { o.contentDescription }.getOrNull()?.takeIf { it.isNotBlank() }
@@ -698,14 +713,8 @@ class SetupWizardE2ETest {
         }
     }
 
-    /** Wipes all SharedPreferences for a fresh wizard, since `pm clear` would kill the in-process test. */
-    private fun clearAllSharedPrefs() {
-        val ctx = instrumentation.targetContext
-        File(ctx.applicationInfo.dataDir, "shared_prefs").listFiles()?.forEach { f ->
-            if (f.name.endsWith(".xml"))
-                ctx.getSharedPreferences(f.name.removeSuffix(".xml"), Context.MODE_PRIVATE).edit().clear().commit()
-        }
-    }
+    /** All settings, for a fresh wizard. */
+    private fun clearAllSharedPrefs() = clearAppSettings(instrumentation.targetContext)
 
     companion object {
 

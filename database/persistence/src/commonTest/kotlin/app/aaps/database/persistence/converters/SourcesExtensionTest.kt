@@ -2,11 +2,8 @@ package app.aaps.database.persistence.converters
 
 import app.aaps.core.data.ue.Sources
 import app.aaps.database.entities.UserEntry
-import kotlin.test.assertEquals
-import kotlin.test.assertFalse
-import kotlin.test.assertNull
-import kotlin.test.assertTrue
 import kotlin.test.Test
+import kotlin.test.assertEquals
 
 internal class SourcesExtensionTest {
 
@@ -36,6 +33,9 @@ internal class SourcesExtensionTest {
 
         assertEquals(UserEntry.Sources.Garmin, Sources.Garmin.toDb())
         assertEquals(Sources.Garmin, UserEntry.Sources.Garmin.fromDb())
+
+        assertEquals(UserEntry.Sources.DexcomG7, Sources.DexcomG7.toDb())
+        assertEquals(Sources.DexcomG7, UserEntry.Sources.DexcomG7.fromDb())
     }
 
     @Test

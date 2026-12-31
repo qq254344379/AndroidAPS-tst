@@ -2,6 +2,7 @@ package app.aaps.plugins.source
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.os.Bundle
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import app.aaps.core.data.model.GV
@@ -13,16 +14,23 @@ import app.aaps.core.interfaces.configuration.Config
 import app.aaps.core.interfaces.db.PersistenceLayer
 import app.aaps.core.interfaces.logging.AAPSLogger
 import app.aaps.core.interfaces.logging.LTag
+import app.aaps.core.interfaces.notifications.NotificationManager
 import app.aaps.core.interfaces.plugin.PluginBase
 import app.aaps.core.interfaces.plugin.PluginDescription
 import app.aaps.core.interfaces.resources.ResourceHelper
 import app.aaps.core.interfaces.source.BgSource
+import app.aaps.core.interfaces.source.CalibrationMode
 import app.aaps.core.interfaces.utils.fabric.FabricPrivacy
 import app.aaps.core.keys.interfaces.Preferences
 import app.aaps.core.keys.interfaces.TextRef
 import app.aaps.core.objects.workflow.LoggingWorker
 import app.aaps.core.objects.workflow.MetroWorkerCreator
 import app.aaps.core.ui.compose.icons.IcGenericCgm
+import app.aaps.core.utils.receivers.DataInbox
+import app.aaps.core.utils.receivers.Inbox
+import app.aaps.plugins.source.cgmapps.CgmAppCatalog
+import app.aaps.plugins.source.cgmapps.CgmApps
+import app.aaps.plugins.source.cgmapps.calibrationMode
 import app.aaps.plugins.source.compose.BgSourceComposeContent
 import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.Assisted
@@ -33,6 +41,7 @@ import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.IntKey
 import dev.zacsweers.metro.SingleIn
 import dev.zacsweers.metro.binding
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import org.json.JSONArray
 import org.json.JSONException
@@ -40,11 +49,14 @@ import org.json.JSONException
 @ContributesIntoMap(AppScope::class, binding = binding<PluginBase>())
 @IntKey(510)
 @SingleIn(AppScope::class)
-class PatchedSiAppPlugin @Inject constructor(
+@Inject
+class PatchedSiAppPlugin(
     rh: ResourceHelper,
     aapsLogger: AAPSLogger,
     preferences: Preferences,
     config: Config,
+    notificationManager: NotificationManager,
+    private val cgmAppCatalog: CgmAppCatalog
 ) : AbstractBgSourcePlugin(
     PluginDescription()
         .mainType(PluginType.BGSOURCE)
@@ -58,17 +70,27 @@ class PatchedSiAppPlugin @Inject constructor(
         .preferencesVisibleInSimpleMode(false)
         .description(TextRef.AndroidRes(R.string.description_source_patched_si_app)),
     ownPreferences = emptyList(),
-    aapsLogger, rh, preferences, config
+    aapsLogger, rh, preferences, config, notificationManager
 ), BgSource {
 
+    /** The SIBIONICS apps (GS1, GS3). A patched app may have its own package, which AAPS does not know. */
+    override val appPackages: List<String>
+        get() = cgmAppCatalog.apps.packagesOf(CgmApps.SIBIONICS)
 
-    class PatchedSiAppWorker @AssistedInject constructor(
+    /** SIBIONICS sensors are factory calibrated and the app takes no calibration: AAPS's calibration plugin may. */
+    override val calibrationMode: CalibrationMode
+        get() = cgmAppCatalog.firstInstalled(CgmApps.SIBIONICS).calibrationMode()
+
+
+    @AssistedInject
+    class PatchedSiAppWorker(
         @Assisted context: Context,
         @Assisted params: WorkerParameters,
         aapsLogger: AAPSLogger,
         fabricPrivacy: FabricPrivacy,
         private val patchedSIAppPlugin: PatchedSiAppPlugin,
-        private val persistenceLayer: PersistenceLayer
+        private val persistenceLayer: PersistenceLayer,
+        private val dataInbox: DataInbox
     ) : LoggingWorker(context, params, Dispatchers.IO, aapsLogger, fabricPrivacy) {
 
         /**
@@ -81,13 +103,15 @@ class PatchedSiAppPlugin @Inject constructor(
             override fun create(context: Context, params: WorkerParameters): PatchedSiAppWorker
         }
 
+        override suspend fun doWorkAndLog(): Result =
+            dataInbox.processAll(PatchedSiAppInbox, patchedSIAppPlugin.isEnabled(), aapsLogger) { processBundle(it) }
+
         @SuppressLint("CheckResult")
-        override suspend fun doWorkAndLog(): Result {
+        private suspend fun processBundle(bundle: Bundle): Result {
             var ret = Result.success()
-            if (!patchedSIAppPlugin.isEnabled()) return Result.success(workDataOf("Result" to "Plugin not enabled"))
-            val collection = inputData.getString("collection") ?: return Result.failure(workDataOf("Error" to "missing collection"))
+            val collection = bundle.getString("collection") ?: return Result.failure(workDataOf("Error" to "missing collection"))
             if (collection == "entries") {
-                val data = inputData.getString("data")
+                val data = bundle.getString("data")
                 aapsLogger.debug(LTag.BGSOURCE, "Received SI App Data $data")
                 if (!data.isNullOrEmpty()) {
                     try {
@@ -103,7 +127,7 @@ class PatchedSiAppPlugin @Inject constructor(
                                         raw = null,
                                         noise = null,
                                         trendArrow = TrendArrow.fromString(jsonObject.getString("direction")),
-                                        sourceSensor = SourceSensor.SIBIONIC
+                                        sourceSensor = SourceSensor.SIBIONIC_UNKNOWN
                                     )
 
                                 else  -> aapsLogger.debug(LTag.BGSOURCE, "Unknown entries type: $type")
@@ -111,6 +135,9 @@ class PatchedSiAppPlugin @Inject constructor(
                         }
                         try {
                             persistenceLayer.insertCgmSourceData(Sources.SiBionic, glucoseValues, emptyList(), null)
+                        } catch (e: CancellationException) {
+                            // The inbox puts this data back for the next run.
+                            throw e
                         } catch (e: Exception) {
                             ret = Result.failure(workDataOf("Error" to e.toString()))
                         }
@@ -126,3 +153,5 @@ class PatchedSiAppPlugin @Inject constructor(
         }
     }
 }
+
+object PatchedSiAppInbox : Inbox<Bundle>("si-app-bg", PatchedSiAppPlugin.PatchedSiAppWorker::class.java)

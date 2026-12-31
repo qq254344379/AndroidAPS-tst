@@ -1,5 +1,11 @@
 package app.aaps.core.interfaces.notifications
 
+import platform.UserNotifications.UNNotificationInterruptionLevel.UNNotificationInterruptionLevelActive
+import platform.UserNotifications.UNNotificationInterruptionLevel.UNNotificationInterruptionLevelPassive
+import platform.UserNotifications.UNNotificationInterruptionLevel.UNNotificationInterruptionLevelTimeSensitive
+import platform.UserNotifications.UNNotificationPresentationOptionBanner
+import platform.UserNotifications.UNNotificationPresentationOptionList
+import platform.UserNotifications.UNNotificationPresentationOptionSound
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
@@ -58,6 +64,48 @@ class IosNotificationDelegateTest {
         IosNotificationDelegate.dispatch("action", "notification")
 
         assertEquals(listOf("first"), seen)
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Foreground presentation
+    // ---------------------------------------------------------------------------------------------
+
+    /**
+     * Each flag is checked on its own rather than against one combined number, so a failure names
+     * which part of the presentation was lost. Answering `willPresent` at all is what stops iOS
+     * showing nothing while AAPS is frontmost; these three are what it should show.
+     */
+    @Test
+    fun `a notification arriving while the app is in front is shown and listed and keeps its sound`() {
+        val options = IosNotificationDelegate.PRESENTATION_OPTIONS
+
+        assertEquals(
+            UNNotificationPresentationOptionBanner,
+            options and UNNotificationPresentationOptionBanner,
+            "no banner while the app is in front"
+        )
+        assertEquals(
+            UNNotificationPresentationOptionList,
+            options and UNNotificationPresentationOptionList,
+            "not kept in Notification Centre"
+        )
+        assertEquals(
+            UNNotificationPresentationOptionSound,
+            options and UNNotificationPresentationOptionSound,
+            "the notification's own sound is suppressed"
+        )
+    }
+
+    /** A passive notification shows no banner in the background, so it must not show one in front either. */
+    @Test
+    fun `a passive notification arriving while the app is in front is only listed`() {
+        assertEquals(UNNotificationPresentationOptionList, IosNotificationDelegate.presentationOptionsFor(UNNotificationInterruptionLevelPassive))
+    }
+
+    @Test
+    fun `any other notification arriving while the app is in front is shown as before`() {
+        assertEquals(IosNotificationDelegate.PRESENTATION_OPTIONS, IosNotificationDelegate.presentationOptionsFor(UNNotificationInterruptionLevelActive))
+        assertEquals(IosNotificationDelegate.PRESENTATION_OPTIONS, IosNotificationDelegate.presentationOptionsFor(UNNotificationInterruptionLevelTimeSensitive))
     }
 
     /** Both real users register: the notification platform and the loop notifier. */

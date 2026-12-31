@@ -6,9 +6,9 @@ import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.uiautomator.By
 import androidx.test.uiautomator.UiDevice
 import androidx.test.uiautomator.Until
-import app.aaps.di.testGraphs
 import app.aaps.AapsInstrumentedTest
 import app.aaps.core.interfaces.ui.UiInteraction
+import app.aaps.di.testGraphs
 import com.google.common.truth.Truth.assertThat
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -40,13 +40,16 @@ class ErrorActivityInjectionTest : AapsInstrumentedTest() {
         // On the main thread on purpose: runAlarm takes the direct-launch path only from there, and the
         // off-main path posts a full screen intent instead, which a test cannot tap reliably.
         instrumentation.runOnMainSync {
-            uiInteraction.runAlarm(status = "member injector check", title = "Metro alarm")
+            uiInteraction.runAlarm(key = "injection-check", status = "member injector check", title = "Metro alarm")
         }
 
         assertThat(device.wait(Until.findObject(By.textContains("Metro alarm")), TIMEOUT)).isNotNull()
         assertThat(device.wait(Until.findObject(By.textContains("member injector check")), TIMEOUT)).isNotNull()
 
-        device.pressBack()
+        // Silenced somewhere else, as on the watch: the screen closes. Left with Back, the alarm would go on as a
+        // notification over the next test.
+        uiInteraction.stopAlarm("test end")
+        assertThat(device.wait(Until.gone(By.textContains("Metro alarm")), TIMEOUT)).isTrue()
     }
 
     /**

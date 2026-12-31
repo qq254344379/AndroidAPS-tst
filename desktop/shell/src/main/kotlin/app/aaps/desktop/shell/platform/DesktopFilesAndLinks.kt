@@ -7,6 +7,7 @@ import app.aaps.core.interfaces.maintenance.PrefsFileInfo
 import app.aaps.core.interfaces.plugin.PermissionGroup
 import app.aaps.core.interfaces.plugin.PluginPermissions
 import app.aaps.core.interfaces.ui.UrlOpener
+import app.aaps.implementation.maintenance.DesktopFolders
 import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.ContributesBinding
 import dev.zacsweers.metro.Inject
@@ -33,7 +34,8 @@ import kotlin.time.Instant
  */
 @ContributesBinding(AppScope::class)
 @SingleIn(AppScope::class)
-class DesktopUrlOpener @Inject constructor(
+@Inject
+class DesktopUrlOpener(
     private val aapsLogger: AAPSLogger
 ) : UrlOpener {
 
@@ -50,6 +52,24 @@ class DesktopUrlOpener @Inject constructor(
 }
 
 /**
+ * Shows a folder in the system file manager (Explorer, Finder, ...).
+ *
+ * The desktop has no folder to pick, so the "AAPS directory" row opens it instead. Where opening is
+ * not possible the path is logged, the same fallback [DesktopUrlOpener] uses.
+ */
+fun openFolder(directory: File, aapsLogger: AAPSLogger) {
+    val opened = runCatching {
+        if (!Desktop.isDesktopSupported()) return@runCatching false
+        val desktop = Desktop.getDesktop()
+        if (!desktop.isSupported(Desktop.Action.OPEN)) return@runCatching false
+        directory.mkdirs()
+        desktop.open(directory)
+        true
+    }.getOrDefault(false)
+    if (!opened) aapsLogger.error(LTag.CORE, "Could not open the folder; it is ${directory.path}")
+}
+
+/**
  * Nothing to ask for.
  *
  * A JVM has no runtime permission model, so both lists are genuinely empty - this is a true answer
@@ -57,7 +77,8 @@ class DesktopUrlOpener @Inject constructor(
  */
 @ContributesBinding(AppScope::class)
 @SingleIn(AppScope::class)
-class DesktopPluginPermissions @Inject constructor() : PluginPermissions {
+@Inject
+class DesktopPluginPermissions() : PluginPermissions {
 
     override fun collectMissingPermissions(): List<PermissionGroup> = emptyList()
 
@@ -72,17 +93,19 @@ class DesktopPluginPermissions @Inject constructor() : PluginPermissions {
  * directly and needs no granting step - [isDirectoryAccessGranted] is true because there is nothing
  * to grant.
  *
- * The files are only listed here. Reading one back is `ImportExportPrefs`, which is not ported yet,
- * so the import screen will show what exists and then refuse to open it. That is the honest order to
- * build this in: seeing the list is what tells you the directory is right.
+ * The files are only listed here. Reading one back is `ImportExportPrefs`, which desktop now has
+ * through the shared `LocalImportExportPrefs`, so a file listed here can also be opened.
  */
 @ContributesBinding(AppScope::class)
 @SingleIn(AppScope::class)
-class DesktopPrefsFileInfo @Inject constructor(
+@Inject
+class DesktopPrefsFileInfo(
     private val aapsLogger: AAPSLogger
 ) : PrefsFileInfo {
 
-    private val exportDir = File(File(System.getProperty("user.home"), ".aaps"), "exports")
+    // Asked for rather than spelled out again. This used to be its own ".aaps/exports" literal while
+    // JvmPrefsFileAccess wrote to "AAPS/exports", so every export succeeded and none was ever listed.
+    private val exportDir = DesktopFolders.preferences
 
     override fun listPreferenceFiles(): MutableList<PrefsFile> {
         val files = runCatching {
@@ -99,6 +122,9 @@ class DesktopPrefsFileInfo @Inject constructor(
 
     /** True: a desktop reads its own folder without asking anyone. */
     override fun isDirectoryAccessGranted(): Boolean = true
+
+    /** The AAPS folder itself, not its `preferences` child: the user also needs it to find `extra` and `exports`. */
+    override fun directoryPath(): String = DesktopFolders.root.path
 
     /**
      * How long ago an export was written, as a rough "3 d" or "5 h".

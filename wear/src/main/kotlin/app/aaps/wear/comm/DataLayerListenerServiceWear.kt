@@ -1,8 +1,10 @@
 package app.aaps.wear.comm
 
+import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.Context
 import android.content.Intent
 import android.os.Handler
 import android.os.HandlerThread
@@ -21,8 +23,10 @@ import app.aaps.core.interfaces.sharedPreferences.SP
 import app.aaps.shared.impl.weardata.ZipWatchfaceFormat
 import app.aaps.wear.R
 import app.aaps.wear.events.EventWearPreferenceChange
+import app.aaps.wear.events.EventWearSendFailed
 import app.aaps.wear.heartrate.HeartRateListener
-import app.aaps.wear.interaction.ConfigurationActivity
+import app.aaps.wear.interaction.menus.MainMenuActivity
+import app.aaps.wear.watchfaces.WatchFacePushHelper
 import app.aaps.wear.wearStepCount.StepCountListener
 import com.google.android.gms.tasks.Tasks
 import com.google.android.gms.wearable.CapabilityClient
@@ -53,6 +57,7 @@ class DataLayerListenerServiceWear : WearableListenerService() {
     @Inject lateinit var sp: SP
     @Inject lateinit var rxBus: RxBus
     @Inject lateinit var aapsSchedulers: AapsSchedulers
+    @Inject lateinit var watchFacePushHelper: WatchFacePushHelper
 
     private val dataClient by lazy { Wearable.getDataClient(this) }
     private val messageClient by lazy { Wearable.getMessageClient(this) }
@@ -73,7 +78,7 @@ class DataLayerListenerServiceWear : WearableListenerService() {
     override fun onCreate() {
         injectMetroMembers(this)
         super.onCreate()
-        startForegroundService()
+        enterForeground()
         handler.post { updateTranscriptionCapability() }
         // scope is Main.immediate, which is the right lifetime. The two sends observed on io and talk
         // to the Data Layer, so those bodies go back to IO; the preference one observed on main and
@@ -94,6 +99,16 @@ class DataLayerListenerServiceWear : WearableListenerService() {
 
         updateHeartRateListener()
         updateStepsCountListener()
+
+        // A watch with Watch Face Push has no code-based face to ask the phone for its data, so
+        // nothing would ask until a menu or a tile is opened. The pushed face choice lives on the
+        // phone, and after a reinstall the watch starts with the default face until the
+        // preferences arrive. So ask now. Posted behind the capability lookup above, on the same
+        // thread: that is the first moment a node is known, and the collectors above exist by then.
+        handler.post {
+            if (watchFacePushHelper.isSupported())
+                rxBus.send(EventWearToMobile(EventData.ActionResendData("DataLayerListenerServiceWear::onCreate")))
+        }
     }
 
     override fun onCapabilityChanged(p0: CapabilityInfo) {
@@ -115,7 +130,9 @@ class DataLayerListenerServiceWear : WearableListenerService() {
 
         when (messageEvent.path) {
             rxPath     -> {
-                aapsLogger.debug(LTag.WEAR, "onMessageReceived: ${String(messageEvent.data)}")
+                // Size only, like the data path below: the whole payload (GraphData is the big one)
+                // went into the log file on every sync, and the type is logged by its handler anyway.
+                aapsLogger.debug(LTag.WEAR, "onMessageReceived: ${messageEvent.data.size}")
                 val command = EventData.deserialize(String(messageEvent.data))
                 rxBus.send(command.also { it.sourceNodeId = messageEvent.sourceNodeId })
                 // Use this sender
@@ -137,6 +154,9 @@ class DataLayerListenerServiceWear : WearableListenerService() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // Refused in onCreate when the phone's link created this service in the background: this is
+        // the start from the alarm, or from a screen of the app, and now it is allowed.
+        enterForeground()
         when (intent?.action) {
 
             INTENT_CANCEL_BOLUS        -> {
@@ -152,25 +172,19 @@ class DataLayerListenerServiceWear : WearableListenerService() {
         return START_STICKY
     }
 
-    private fun startForegroundService() {
-        createNotificationChannel()
-        val notificationIntent = Intent(this, ConfigurationActivity::class.java)
-        val pendingIntent = PendingIntent.getActivity(this, 0, notificationIntent, PendingIntent.FLAG_IMMUTABLE)
-        val notification = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle(getString(R.string.datalayer_notification_title))
-            .setContentText(getString(R.string.datalayer_notification_text))
-            .setPriority(NotificationCompat.PRIORITY_LOW)
-            .setSmallIcon(R.drawable.ic_icon)
-            .setContentIntent(pendingIntent)
-            .build()
-        startForeground(FOREGROUND_NOTIF_ID, notification)
+    /** False until Android let this service be a foreground one, see [ForegroundStart]. */
+    private var inForeground = false
+
+    private fun enterForeground() {
+        if (inForeground) return
+        inForeground = ForegroundStart.attempt(this, aapsLogger) { startForeground(FOREGROUND_NOTIF_ID, foregroundNotification(this)) }
     }
 
     private fun updateHeartRateListener() {
         if (sp.getBoolean(R.string.key_heart_rate_sampling, false)) {
             if (heartRateListener == null) {
                 heartRateListener = HeartRateListener(
-                    this, aapsLogger, sp, aapsSchedulers
+                    this, aapsLogger, sp, rxBus, aapsSchedulers
                 ).also { hrl -> disposable += hrl }
             }
         } else {
@@ -185,7 +199,7 @@ class DataLayerListenerServiceWear : WearableListenerService() {
         if (sp.getBoolean(R.string.key_steps_sampling, false)) {
             if (stepCountListener == null) {
                 stepCountListener = StepCountListener(
-                    this, aapsLogger, aapsSchedulers
+                    this, aapsLogger, rxBus, aapsSchedulers
                 ).also { scl -> disposable += scl }
             }
         } else {
@@ -196,17 +210,6 @@ class DataLayerListenerServiceWear : WearableListenerService() {
         }
     }
 
-    @Suppress("PrivatePropertyName")
-    private val CHANNEL_ID: String = "DataLayerForegroundServiceChannel"
-    private fun createNotificationChannel() {
-        val serviceChannel = NotificationChannel(CHANNEL_ID, "Data Layer Foreground Service Channel", NotificationManager.IMPORTANCE_LOW)
-        serviceChannel.setShowBadge(false)
-        serviceChannel.enableLights(false)
-        serviceChannel.enableVibration(false)
-        serviceChannel.setSound(null, null)
-        val manager = getSystemService(NotificationManager::class.java)
-        manager.createNotificationChannel(serviceChannel)
-    }
 
     private var transcriptionNodeId: String? = null
 
@@ -253,9 +256,23 @@ class DataLayerListenerServiceWear : WearableListenerService() {
                     addOnSuccessListener { }
                     addOnFailureListener {
                         aapsLogger.debug(LTag.WEAR, "sendMessage:  $path failure $it")
+                        reportSendFailure(data)
                     }
                 }
-        } ?: aapsLogger.debug(LTag.WEAR, "sendMessage: Ignoring message. No node selected.")
+        } ?: run {
+            aapsLogger.debug(LTag.WEAR, "sendMessage: Ignoring message. No node selected.")
+            reportSendFailure(data)
+        }
+    }
+
+    /**
+     * Tells the watch app that a request or a ✓ of the wearer did not leave the watch, so the wearer gets an
+     * error at once and does not wait for the time limit. Other messages (heart rate, steps, data requests) have
+     * nobody who waits for an answer.
+     */
+    private fun reportSendFailure(data: String?) {
+        val payload = data?.let { runCatching { EventData.deserialize(it) }.getOrNull() } ?: return
+        if (payload.needsAnswerOfPhone() || payload.isConfirmOfWearer()) rxBus.send(EventWearSendFailed(payload))
     }
 
     private fun sendMessage(path: String, data: ByteArray) {
@@ -299,8 +316,42 @@ class DataLayerListenerServiceWear : WearableListenerService() {
         const val FOREGROUND_NOTIF_ID = 3
         const val CHANGE_NOTIF_ID = 556677
 
-        const val AAPS_NOTIFY_CHANNEL_ID_OPEN_LOOP = "AndroidAPS-OpenLoop"
+        // Do not change the ID: Android keeps the user's channel settings by ID. The name shown is set
+        // where the channel is created ("AAPS Open Loop").
+        const val AAPS_NOTIFY_CHANNEL_ID_OPEN_LOOP_OLD = "AndroidAPS-OpenLoop"
+        const val AAPS_NOTIFY_CHANNEL_ID_OPEN_LOOP = "AndroidAPS-OpenLoop-v2"
         const val AAPS_NOTIFY_CHANNEL_ID_BOLUS_PROGRESS = "bolus progress vibration"
         const val AAPS_NOTIFY_CHANNEL_ID_BOLUS_PROGRESS_SILENT = "bolus progress silent"
+
+        private const val FOREGROUND_CHANNEL_ID = "DataLayerForegroundServiceChannel"
+
+        /**
+         * The one "AAPS is running" notification of the watch app, on its own channel.
+         *
+         * Every foreground service of the watch app shows this same notification with
+         * [FOREGROUND_NOTIF_ID]. Android then shows it once, however many of the services run, and
+         * keeps it until the last of them stops. A user who has hidden the channel has hidden it for
+         * all of them. Used by this service and by `WatchDirectService`.
+         */
+        fun foregroundNotification(context: Context): Notification {
+            val channel = NotificationChannel(FOREGROUND_CHANNEL_ID, "Data Layer Foreground Service Channel", NotificationManager.IMPORTANCE_LOW)
+            channel.setShowBadge(false)
+            channel.enableLights(false)
+            channel.enableVibration(false)
+            channel.setSound(null, null)
+            context.getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+            // A tap opens the main menu, the screen the launcher opens. It opened ConfigurationActivity, which is
+            // the system's watch face editor and needs the editor's intent: started without it, the watch app
+            // crashed with "name is null" (Crashlytics 2026-11).
+            val openIntent = Intent(context, MainMenuActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            val open = PendingIntent.getActivity(context, 0, openIntent, PendingIntent.FLAG_IMMUTABLE)
+            return NotificationCompat.Builder(context, FOREGROUND_CHANNEL_ID)
+                .setContentTitle(context.getString(R.string.datalayer_notification_title))
+                .setContentText(context.getString(R.string.datalayer_notification_text))
+                .setPriority(NotificationCompat.PRIORITY_LOW)
+                .setSmallIcon(R.drawable.ic_icon)
+                .setContentIntent(open)
+                .build()
+        }
     }
 }

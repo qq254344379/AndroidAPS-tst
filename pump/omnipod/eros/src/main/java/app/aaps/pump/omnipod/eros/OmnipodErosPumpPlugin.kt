@@ -17,16 +17,22 @@ import app.aaps.core.data.pump.defs.PumpType
 import app.aaps.core.data.pump.defs.TimeChangeType
 import app.aaps.core.data.time.T.Companion.msecs
 import app.aaps.core.data.ue.Sources
+import app.aaps.core.interfaces.di.PumpDriver
 import app.aaps.core.interfaces.logging.AAPSLogger
 import app.aaps.core.interfaces.logging.LTag
 import app.aaps.core.interfaces.notifications.AlarmSound
 import app.aaps.core.interfaces.notifications.NotificationId
 import app.aaps.core.interfaces.notifications.NotificationManager
 import app.aaps.core.interfaces.plugin.OwnDatabasePlugin
+import app.aaps.core.interfaces.plugin.PluginBase
 import app.aaps.core.interfaces.plugin.PluginDescription
+import app.aaps.core.interfaces.profile.Profile
+import app.aaps.core.interfaces.protection.ProtectionCheck
 import app.aaps.core.interfaces.pump.BlePreCheck
 import app.aaps.core.interfaces.pump.DetailedBolusInfo
 import app.aaps.core.interfaces.pump.OmnipodEros
+import app.aaps.core.interfaces.pump.PatchPump
+import app.aaps.core.interfaces.pump.PendingPatchChange
 import app.aaps.core.interfaces.pump.Pump
 import app.aaps.core.interfaces.pump.PumpEnactResult
 import app.aaps.core.interfaces.pump.PumpInsulin
@@ -99,6 +105,11 @@ import app.aaps.pump.omnipod.eros.rileylink.service.RileyLinkOmnipodService
 import app.aaps.pump.omnipod.eros.ui.compose.OmnipodErosComposeContent
 import app.aaps.pump.omnipod.eros.util.AapsOmnipodUtil
 import app.aaps.pump.omnipod.eros.util.OmnipodAlertUtil
+import dev.zacsweers.metro.AppScope
+import dev.zacsweers.metro.ContributesIntoMap
+import dev.zacsweers.metro.Inject
+import dev.zacsweers.metro.SingleIn
+import dev.zacsweers.metro.binding
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -116,14 +127,8 @@ import org.joda.time.Duration
 import org.joda.time.Instant
 import java.util.Optional
 import java.util.function.Supplier
-import app.aaps.core.interfaces.di.PumpDriver
-import app.aaps.core.interfaces.plugin.PluginBase
-import dev.zacsweers.metro.AppScope
-import dev.zacsweers.metro.ContributesIntoMap
+import kotlin.math.roundToInt
 import dev.zacsweers.metro.IntKey as MetroIntKey
-import dev.zacsweers.metro.binding
-import dev.zacsweers.metro.Inject
-import dev.zacsweers.metro.SingleIn
 
 /**
  * Created by andy on 23.04.18.
@@ -134,7 +139,8 @@ import dev.zacsweers.metro.SingleIn
 @PumpDriver
 @MetroIntKey(1070)
 @SingleIn(AppScope::class)
-class OmnipodErosPumpPlugin @Inject constructor(
+@Inject
+class OmnipodErosPumpPlugin(
     aapsLogger: AAPSLogger,
     override val rh: ResourceHelper,
     preferences: Preferences,
@@ -150,28 +156,32 @@ class OmnipodErosPumpPlugin @Inject constructor(
     private val omnipodAlertUtil: OmnipodAlertUtil,
     private val pumpSync: PumpSync,
     private val uiInteraction: UiInteraction,
-    private val notificationManager: NotificationManager,
+    notificationManager: NotificationManager,
     private val erosHistoryDatabase: ErosHistoryDatabase,
     private val pumpEnactResultProvider: () -> PumpEnactResult,
-    private val protectionCheck: app.aaps.core.interfaces.protection.ProtectionCheck,
+    private val protectionCheck: ProtectionCheck,
     private val blePreCheck: BlePreCheck
 ) : PumpPluginBase(
     pluginDescription = PluginDescription()
         .mainType(PluginType.PUMP)
-        .composeContent { _ ->
+        .composeContent { plugin ->
             OmnipodErosComposeContent(
                 pluginName = rh.gs(R.string.omnipod_eros_name),
                 protectionCheck = protectionCheck,
-                blePreCheck = blePreCheck
+                blePreCheck = blePreCheck,
+                pendingPatchChange = (plugin as OmnipodErosPumpPlugin).pendingPatchChange
             )
         }
         .icon(IcPluginOmnipod)
         .pluginName(TextRef.AndroidRes(R.string.omnipod_eros_name))
-        .shortName(TextRef.AndroidRes(R.string.omnipod_eros_name_short))
         .description(TextRef.AndroidRes(R.string.omnipod_eros_pump_description)),
     ownPreferences = ErosBooleanPreferenceKey.entries + ErosLongNonPreferenceKey.entries + ErosStringNonPreferenceKey.entries,
-    aapsLogger, rh, preferences, commandQueue
-), Pump, RileyLinkPumpDevice, OmnipodEros, OwnDatabasePlugin {
+    aapsLogger, rh, preferences, commandQueue, notificationManager
+), Pump, RileyLinkPumpDevice, OmnipodEros, OwnDatabasePlugin, PatchPump {
+
+    internal val pendingPatchChange = PendingPatchChange()
+
+    override fun requestPatchChange() = pendingPatchChange.request()
 
     private var scope: CoroutineScope? = null
     private val displayConnectionMessages = false
@@ -293,10 +303,10 @@ class OmnipodErosPumpPlugin @Inject constructor(
             preferences.observe(RileylinkBooleanPreferenceKey.ShowReportedBatteryLevel).drop(1).map {},
             preferences.observe(ErosBooleanPreferenceKey.BatteryChangeLogging).drop(1).map {},
             preferences.observe(ErosBooleanPreferenceKey.TimeChangeEnabled).drop(1).map {},
-            preferences.observe(OmnipodBooleanPreferenceKey.SoundUncertainBolusNotification).drop(1).map {},
-            preferences.observe(OmnipodBooleanPreferenceKey.SoundUncertainSmbNotification).drop(1).map {},
-            preferences.observe(OmnipodBooleanPreferenceKey.SoundUncertainTbrNotification).drop(1).map {},
-            preferences.observe(OmnipodBooleanPreferenceKey.AutomaticallyAcknowledgeAlerts).drop(1).map {},
+            preferences.observe(ErosBooleanPreferenceKey.SoundUncertainBolusNotification).drop(1).map {},
+            preferences.observe(ErosBooleanPreferenceKey.SoundUncertainSmbNotification).drop(1).map {},
+            preferences.observe(ErosBooleanPreferenceKey.SoundUncertainTbrNotification).drop(1).map {},
+            preferences.observe(ErosBooleanPreferenceKey.AutomaticallyAcknowledgeAlerts).drop(1).map {},
         ).collectResilient(newScope, aapsLogger, LTag.PUMP) { aapsOmnipodErosManager.reloadSettings() }
         merge(
             preferences.observe(OmnipodBooleanPreferenceKey.ExpirationReminder).drop(1).map {},
@@ -377,7 +387,7 @@ class OmnipodErosPumpPlugin @Inject constructor(
             val activeAlerts = podStateManager.activeAlerts
             if (activeAlerts.size() > 0) {
                 val alerts = TextUtils.join(", ", aapsOmnipodUtil.getTranslatedActiveAlerts(podStateManager))
-                val notificationText = rh.gq(app.aaps.pump.omnipod.common.R.plurals.omnipod_common_pod_alerts, activeAlerts.size(), alerts)
+                val notificationText = rh.gq(R.plurals.omnipod_eros_pod_alerts, activeAlerts.size(), alerts)
                 notificationManager.post(NotificationId.OMNIPOD_POD_ALERTS, notificationText)
                 runBlocking { pumpSync.insertAnnouncement(notificationText, null, PumpType.OMNIPOD_EROS, serialNumber()) }
 
@@ -400,8 +410,16 @@ class OmnipodErosPumpPlugin @Inject constructor(
         aapsLogger.debug(LTag.PUMP, "OmnipodPumpPlugin.onStop()")
         scope?.cancel()
         scope = null
+        // statusChecker re-posts itself every STATUS_CHECK_INTERVAL_MILLIS, so without this the chain
+        // kept running after the plugin stopped - reading pod status and touching the service this same
+        // method has just unbound. The looper is deliberately NOT quit: loopHandler is created once with
+        // the plugin, so a later onStart posts to this same handler and a dead looper would swallow it.
+        loopHandler.removeCallbacksAndMessages(null)
         serviceConnection?.let { context.unbindService(it) }
         serviceConnection = null
+        // onServiceDisconnected is not called after unbindService, so drop the reference here.
+        // Otherwise the destroyed service stays alive after a pump switch or config change.
+        rileyLinkOmnipodService = null
     }
 
     private fun queueAcknowledgeAlertsCommand() {
@@ -414,17 +432,17 @@ class OmnipodErosPumpPlugin @Inject constructor(
     private fun updatePodWarningNotifications() {
         if (System.currentTimeMillis() > this.nextPodWarningCheck) {
             if (!podStateManager.isPodRunning) {
-                notificationManager.post(NotificationId.OMNIPOD_POD_NOT_ATTACHED, TextRef.AndroidRes(app.aaps.pump.omnipod.common.R.string.omnipod_common_error_pod_not_attached))
+                notificationManager.post(NotificationId.OMNIPOD_POD_NOT_ATTACHED, TextRef.AndroidRes(R.string.omnipod_eros_error_pod_not_attached))
             } else {
                 notificationManager.dismiss(NotificationId.OMNIPOD_POD_NOT_ATTACHED)
 
                 if (podStateManager.isSuspended) {
-                    notificationManager.post(NotificationId.OMNIPOD_POD_SUSPENDED, TextRef.AndroidRes(app.aaps.pump.omnipod.common.R.string.omnipod_common_error_pod_suspended))
+                    notificationManager.post(NotificationId.OMNIPOD_POD_SUSPENDED, TextRef.AndroidRes(R.string.omnipod_eros_error_pod_suspended))
                 } else {
                     notificationManager.dismiss(NotificationId.OMNIPOD_POD_SUSPENDED)
 
                     if (podStateManager.timeDeviatesMoreThan(OmnipodConstants.TIME_DEVIATION_THRESHOLD)) {
-                        notificationManager.post(NotificationId.OMNIPOD_TIME_OUT_OF_SYNC, TextRef.AndroidRes(app.aaps.pump.omnipod.common.R.string.omnipod_common_error_time_out_of_sync))
+                        notificationManager.post(NotificationId.OMNIPOD_TIME_OUT_OF_SYNC, TextRef.AndroidRes(R.string.omnipod_eros_error_time_out_of_sync))
                     } else {
                         notificationManager.dismiss(NotificationId.OMNIPOD_TIME_OUT_OF_SYNC)
                     }
@@ -522,6 +540,20 @@ class OmnipodErosPumpPlugin @Inject constructor(
             // When we activate a new Pod, we just use ProfileFunction to set the currently active profile
             true
         } else podStateManager.basalSchedule == AapsOmnipodErosManager.mapProfileToBasalSchedule(profile)
+
+    /**
+     * The 24 hourly rates the pod runs: its schedule, each rate rounded to the nearest 0.05 U/h (#2454). An hour is the
+     * insulin of its two half hours. null without an activated pod, or while the pod may not have the schedule
+     * (an uncertain set): the profile counts as it was sent.
+     */
+    override fun deliveredBasal(): List<Profile.ProfileValue>? {
+        if (!podStateManager.isPodActivationCompleted || !podStateManager.isBasalCertain) return null
+        val schedule = podStateManager.basalSchedule ?: return null
+        fun hundredthsAt(minutes: Long) = (schedule.rateAt(Duration.standardMinutes(minutes)) * 100).roundToInt()
+        return (0 until 24).map { hour ->
+            Profile.ProfileValue(hour * SECONDS_PER_HOUR, (hundredthsAt(hour * 60L) + hundredthsAt(hour * 60L + 30)) / 200.0)
+        }
+    }
 
     private val _lastBolusTime = MutableStateFlow<Long?>(null)
     override val lastBolusTime: StateFlow<Long?> = _lastBolusTime
@@ -652,7 +684,12 @@ class OmnipodErosPumpPlugin @Inject constructor(
             return pumpEnactResultProvider().success(false).enacted(false).comment(aapsOmnipodErosManager.translateException(ex))
         }
 
-        uiInteraction.runAlarm(rh.gs(R.string.omnipod_eros_pod_management_pulse_log_value) + ":\n" + result.toString(), rh.gs(R.string.omnipod_eros_pod_management_pulse_log), null)
+        uiInteraction.runAlarm(
+            "omnipod-eros-pulse-log",
+            rh.gs(app.aaps.core.ui.R.string.label_with_colon, rh.gs(R.string.omnipod_eros_pod_management_pulse_log_value)) + "\n" + result.toString(),
+            rh.gs(R.string.omnipod_eros_pod_management_pulse_log),
+            null
+        )
         return pumpEnactResultProvider().success(true).enacted(false)
     }
 
@@ -678,7 +715,7 @@ class OmnipodErosPumpPlugin @Inject constructor(
 
             notificationManager.post(
                 NotificationId.OMNIPOD_POD_ALERTS_UPDATED,
-                TextRef.AndroidRes(app.aaps.pump.omnipod.common.R.string.omnipod_common_confirmation_expiration_alerts_updated),
+                TextRef.AndroidRes(R.string.omnipod_eros_confirmation_expiration_alerts_updated),
                 validMinutes = 60)
         } else {
             aapsLogger.warn(LTag.PUMP, "Failed to configure alerts in Pod")
@@ -807,7 +844,8 @@ class OmnipodErosPumpPlugin @Inject constructor(
         return getOperationNotSupportedWithCustomText(app.aaps.pump.common.R.string.pump_operation_not_supported_by_pump_driver)
     }
 
-    override fun isUseRileyLinkBatteryLevel(): Boolean = aapsOmnipodErosManager.isShowRileyLinkBatteryLevel
+    // The pod has no battery level; the RileyLink's is shown when the user asked for it.
+    override fun reportsBatteryLevel(): Boolean = aapsOmnipodErosManager.isShowRileyLinkBatteryLevel
 
     override fun isBatteryChangeLoggingEnabled(): Boolean = aapsOmnipodErosManager.isBatteryChangeLoggingEnabled
 
@@ -826,7 +864,7 @@ class OmnipodErosPumpPlugin @Inject constructor(
             }
             if (!success) {
                 aapsLogger.warn(LTag.PUMP, "Failed to retrieve Pod status on startup")
-                notificationManager.post(NotificationId.OMNIPOD_STARTUP_STATUS_REFRESH_FAILED, TextRef.AndroidRes(app.aaps.pump.omnipod.common.R.string.omnipod_common_error_failed_to_refresh_status_on_startup))
+                notificationManager.post(NotificationId.OMNIPOD_STARTUP_STATUS_REFRESH_FAILED, TextRef.AndroidRes(R.string.omnipod_eros_error_failed_to_refresh_status_on_startup))
             }
         } else {
             aapsLogger.debug(LTag.PUMP, "Not retrieving Pod status on startup: no Pod running")
@@ -936,23 +974,23 @@ class OmnipodErosPumpPlugin @Inject constructor(
                     OmnipodIntPreferenceKey.ExpirationAlarmHours,
                     OmnipodBooleanPreferenceKey.LowReservoirAlert,
                     OmnipodIntPreferenceKey.LowReservoirAlertUnits,
-                    OmnipodBooleanPreferenceKey.AutomaticallyAcknowledgeAlerts
+                    ErosBooleanPreferenceKey.AutomaticallyAcknowledgeAlerts
                 )
             ),
             // Notifications subscreen
             PreferenceSubScreenDef(
                 key = "omnipod_eros_notifications",
-                titleResId = app.aaps.pump.omnipod.common.R.string.omnipod_common_preferences_category_notifications,
+                titleResId = R.string.omnipod_eros_preferences_category_notifications,
                 items = listOf(
-                    OmnipodBooleanPreferenceKey.SoundUncertainTbrNotification,
-                    OmnipodBooleanPreferenceKey.SoundUncertainSmbNotification,
-                    OmnipodBooleanPreferenceKey.SoundUncertainBolusNotification
+                    ErosBooleanPreferenceKey.SoundUncertainTbrNotification,
+                    ErosBooleanPreferenceKey.SoundUncertainSmbNotification,
+                    ErosBooleanPreferenceKey.SoundUncertainBolusNotification
                 )
             ),
             // Other subscreen
             PreferenceSubScreenDef(
                 key = "omnipod_eros_other",
-                titleResId = app.aaps.pump.omnipod.common.R.string.omnipod_common_preferences_category_other,
+                titleResId = R.string.omnipod_eros_preferences_category_other,
                 items = listOf(
                     ErosBooleanPreferenceKey.ShowSuspendDeliveryButton,
                     ErosBooleanPreferenceKey.ShowPulseLogButton,
@@ -970,5 +1008,6 @@ class OmnipodErosPumpPlugin @Inject constructor(
         const val RESERVOIR_OVER_50_UNITS_DEFAULT: Double = 75.0
         private const val RILEY_LINK_CONNECT_TIMEOUT_MILLIS = 3 * 60 * 1000L // 3 minutes
         private const val STATUS_CHECK_INTERVAL_MILLIS = 60 * 1000L // 1 minute
+        private const val SECONDS_PER_HOUR = 3600
     }
 }

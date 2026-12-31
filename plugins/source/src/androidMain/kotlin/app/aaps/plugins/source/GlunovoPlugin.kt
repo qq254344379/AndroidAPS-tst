@@ -19,15 +19,18 @@ import app.aaps.core.interfaces.configuration.Config
 import app.aaps.core.interfaces.db.PersistenceLayer
 import app.aaps.core.interfaces.logging.AAPSLogger
 import app.aaps.core.interfaces.logging.LTag
+import app.aaps.core.interfaces.notifications.NotificationManager
 import app.aaps.core.interfaces.plugin.PluginBase
 import app.aaps.core.interfaces.plugin.PluginDescription
 import app.aaps.core.interfaces.resources.ResourceHelper
 import app.aaps.core.interfaces.source.BgSource
+import app.aaps.core.interfaces.source.CalibrationMode
 import app.aaps.core.interfaces.utils.DateUtil
 import app.aaps.core.interfaces.utils.fabric.FabricPrivacy
 import app.aaps.core.keys.interfaces.Preferences
 import app.aaps.core.keys.interfaces.TextRef
 import app.aaps.core.ui.compose.icons.IcPluginGlunovo
+import app.aaps.plugins.source.cgmapps.CgmAppCatalog
 import app.aaps.plugins.source.compose.BgSourceComposeContent
 import app.aaps.plugins.source.keys.GlunovoLongKey
 import dev.zacsweers.metro.AppScope
@@ -42,7 +45,8 @@ import kotlinx.coroutines.runBlocking
 @ContributesIntoMap(AppScope::class, binding = binding<PluginBase>())
 @IntKey(480)
 @SingleIn(AppScope::class)
-class GlunovoPlugin @Inject constructor(
+@Inject
+class GlunovoPlugin(
     resourceHelper: ResourceHelper,
     aapsLogger: AAPSLogger,
     preferences: Preferences,
@@ -51,6 +55,8 @@ class GlunovoPlugin @Inject constructor(
     private val persistenceLayer: PersistenceLayer,
     private val dateUtil: DateUtil,
     private val fabricPrivacy: FabricPrivacy,
+    notificationManager: NotificationManager,
+    private val cgmAppCatalog: CgmAppCatalog
 ) : AbstractBgSourcePlugin(
     PluginDescription()
         .mainType(PluginType.BGSOURCE)
@@ -61,12 +67,22 @@ class GlunovoPlugin @Inject constructor(
         }
         .icon(IcPluginGlunovo)
         .pluginName(TextRef.AndroidRes(R.string.glunovo))
-        .shortName(TextRef.AndroidRes(R.string.glunovo))
         .preferencesVisibleInSimpleMode(false)
         .description(TextRef.AndroidRes(R.string.description_source_glunovo)),
     ownPreferences = GlunovoLongKey.entries,
-    aapsLogger, resourceHelper, preferences, config
+    aapsLogger, resourceHelper, preferences, config, notificationManager
 ), BgSource {
+
+    /** The Glunovo app that serves the provider AAPS reads: what the CGM button opens. */
+    override val appPackages: List<String>
+        get() = listOfNotNull(cgmAppCatalog.providerPackage(AUTHORITY.trimEnd('/')))
+
+    /**
+     * The Glunovo i3 sensor needs a finger-stick calibration at least every 12 hours, entered in the Glunovo app. AAPS
+     * reads those calibrations from it, so the calibrate button opens the app. Without the app AAPS has nothing to open.
+     */
+    override val calibrationMode: CalibrationMode
+        get() = if (appPackages.isNotEmpty()) CalibrationMode.OWN_APP else CalibrationMode.AAPS
 
     @VisibleForTesting
     var handler: Handler? = null

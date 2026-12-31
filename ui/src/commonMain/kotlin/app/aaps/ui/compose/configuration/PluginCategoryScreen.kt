@@ -5,7 +5,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.WarningAmber
@@ -19,6 +18,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import app.aaps.core.data.plugin.PluginType
+import app.aaps.core.keys.interfaces.ClientRole
+import app.aaps.core.keys.interfaces.TextRef
 import app.aaps.core.ui.CoreUiStrings
 import app.aaps.core.ui.compose.AapsSpacing
 import app.aaps.core.ui.compose.AapsTopAppBar
@@ -29,7 +30,6 @@ import app.aaps.core.ui.compose.dialogs.OkCancelDialog
 import app.aaps.core.ui.compose.masterEditingEnabled
 import app.aaps.core.ui.compose.navigation.NavigationRequest
 import app.aaps.core.ui.compose.stringResource
-import app.aaps.ui.UiStrings
 import app.aaps.ui.plugin.HardwarePumpConfirmation
 import app.aaps.ui.plugin.PluginSwitchConfirmation
 
@@ -94,8 +94,9 @@ fun PluginCategoryScreen(
         val noneSelected = !category.isMultiSelect && category.plugins.none { it.isEnabled }
         // Offline-gating applies ONLY to synced categories — those control the master's selection, so they
         // need the master reachable. Non-synced categories (SYNC/GENERAL/pump/etc.) are local config and stay
-        // editable offline (no banner, no gate).
-        val editingEnabled = !category.synced || masterEditingEnabled()
+        // editable offline (no banner, no gate). The master's selection is a setting, so a client also needs the
+        // admin role to change it.
+        val editingEnabled = !category.synced || masterEditingEnabled(ClientRole.Admin)
 
         LazyColumn(
             modifier = Modifier
@@ -123,20 +124,41 @@ fun PluginCategoryScreen(
                     NoSelectionWarning()
                 }
             }
-            items(items = category.plugins, key = { it.id }) { plugin ->
-                ConfigPluginCard(
-                    plugin = plugin,
-                    selectionMode = selectionMode,
-                    onCardClick = {
-                        onPluginEnableToggle(plugin.id, category.type, !plugin.isEnabled)
-                    },
-                    onSettingsClick = { onNavigate(NavigationRequest.PluginPreferences(plugin.id)) },
-                    onOpenPluginClick = { onNavigate(NavigationRequest.Plugin(plugin.id)) },
-                    editingEnabled = editingEnabled
-                )
+            category.plugins.forEachIndexed { index, plugin ->
+                category.headings[index]?.let { heading ->
+                    item(key = "heading-$index") { GroupHeading(heading) }
+                }
+                item(key = plugin.id) {
+                    ConfigPluginCard(
+                        plugin = plugin,
+                        selectionMode = selectionMode,
+                        onCardClick = {
+                            onPluginEnableToggle(plugin.id, category.type, !plugin.isEnabled)
+                        },
+                        onSettingsClick = { onNavigate(NavigationRequest.PluginPreferences(plugin.id)) },
+                        onOpenPluginClick = { onNavigate(NavigationRequest.Plugin(plugin.id)) },
+                        editingEnabled = editingEnabled
+                    )
+                }
             }
         }
     }
+}
+
+/** The heading of a group of plugins in a category, such as the BG sources that connect to the sensor themselves. */
+@Composable
+private fun GroupHeading(text: TextRef) {
+    Text(
+        text = stringResource(text),
+        style = MaterialTheme.typography.titleSmall,
+        color = MaterialTheme.colorScheme.primary,
+        modifier = Modifier.padding(
+            start = AapsSpacing.xxLarge,
+            end = AapsSpacing.xxLarge,
+            top = AapsSpacing.large,
+            bottom = AapsSpacing.small
+        )
+    )
 }
 
 @Composable

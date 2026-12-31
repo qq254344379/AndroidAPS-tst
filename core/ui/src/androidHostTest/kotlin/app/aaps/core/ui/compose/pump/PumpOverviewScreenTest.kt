@@ -1,10 +1,13 @@
 package app.aaps.core.ui.compose.pump
 
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasProgressBarRangeInfo
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.text.AnnotatedString
+import app.aaps.core.ui.compose.ScreenAction
 import app.aaps.core.ui.compose.StatusLevel
 import org.junit.Rule
 import org.junit.Test
@@ -43,6 +46,20 @@ class PumpOverviewScreenTest {
     }
 
     @Test
+    fun aBannerCanHaveAProgressBarAndASecondLine() {
+        val state = PumpOverviewUiState(
+            statusBanner = StatusBanner(text = "Warming up", detail = "No glucose yet", progress = 0.6f)
+        )
+        compose.setContent {
+            MaterialTheme { PumpOverviewScreen(state = state) }
+        }
+
+        compose.onNodeWithText("Warming up").assertIsDisplayed()
+        compose.onNodeWithText("No glucose yet").assertIsDisplayed()
+        compose.onNode(hasProgressBarRangeInfo(ProgressBarRangeInfo(0.6f, 0f..1f))).assertIsDisplayed()
+    }
+
+    @Test
     fun showsQueueStatus() {
         val state = PumpOverviewUiState(
             statusBanner = StatusBanner(text = "Idle"),
@@ -77,10 +94,10 @@ class PumpOverviewScreenTest {
     fun showsActionButtons() {
         val state = PumpOverviewUiState(
             primaryActions = listOf(
-                PumpAction(label = "Refresh", category = ActionCategory.PRIMARY, onClick = {})
+                ScreenAction(label = "Refresh", onClick = {})
             ),
             managementActions = listOf(
-                PumpAction(label = "Pump history", category = ActionCategory.MANAGEMENT, onClick = {})
+                ScreenAction(label = "Pump history", onClick = {})
             )
         )
         compose.setContent {
@@ -95,8 +112,8 @@ class PumpOverviewScreenTest {
     fun hidesInvisibleAction() {
         val state = PumpOverviewUiState(
             managementActions = listOf(
-                PumpAction(label = "Visible action", category = ActionCategory.MANAGEMENT, onClick = {}),
-                PumpAction(label = "Hidden action", category = ActionCategory.MANAGEMENT, visible = false, onClick = {})
+                ScreenAction(label = "Visible action", onClick = {}),
+                ScreenAction(label = "Hidden action", visible = false, onClick = {})
             )
         )
         compose.setContent {

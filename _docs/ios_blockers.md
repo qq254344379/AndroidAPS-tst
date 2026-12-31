@@ -1,5 +1,14 @@
 # iOS blockers
 
+> **Audited 2026-09-21 at `7e303d9bb5`, on macOS.** Only the claims below were checked against the
+> tree; everything else in this file is as it was and may be older than it looks. Corrected: the
+> alarm entry in "Known gaps" said iOS alarms are silent and they are not, and two rows of the
+> "Open" table were already done. Verified unchanged in the same pass: `compileKotlinIosArm64`,
+> `:ios:shell:linkDebugFrameworkIosArm64` and `iosSimulatorArm64Test` are all green (714 tests, 0
+> failures, 14 modules). Every row of the "Open" table, the dependency-cycle section and the
+> `BtConnectionSource` note were then checked too - each carries its own dated result. **Not
+> checked:** everything outside the "Open" and "Known gaps" sections, which is most of this file.
+
 Things the iOS branch needs from the phone side. Written by the macOS session, for the Windows
 session to pick up. Newest findings at the top of each list.
 
@@ -132,7 +141,7 @@ anything they do. Nine need no other change at all:
 | `ProtectionCheckImpl` | `java.util.concurrent.atomic.AtomicLong` -> `kotlin.concurrent.atomics` |
 | `AutosensDataObject` | `java.util.Locale` |
 | `ActiveSceneManager` | `org.json.JSONObject` -> kotlinx, as `ProfileRepositoryImpl` did |
-| `WizardBolusExecutorImpl` | still `javax.inject`; also `ConcurrentHashMap` and `AtomicLong` |
+| `MasterActionExecutorImpl` | still `javax.inject`; also `ConcurrentHashMap` and `AtomicLong` |
 
 Left for the kmp session because it is a sweep across one module rather than iOS work. Worth doing
 mostly because each one that moves is one less thing an iOS graph cannot build - `ProtectionCheck`
@@ -143,6 +152,259 @@ Two warnings from having done several of these:
 - `@Synchronized` does not exist in `commonMain`. Use `AapsLock`, as `PreferencesImpl` does.
 - `Dispatchers.IO` reports itself as `internal` rather than missing. Use `aapsIoDispatcher` from
   `:core:interfaces`.
+
+## For the iOS side: move the database out of Documents, with a migration that fails closed
+
+> **Done on the iOS side, and the question is answered: yes, a build has reached a tester with real
+> data.** The TestFlight build is installed on an iPhone 15, so by this section's own criterion the
+> migration wants a second pair of eyes. What to look at first is `resolveDatabasePath`, which
+> decides the path from what is on disk rather than from what the move returned - a rollback can
+> fail too, and trusting the return value there strands the `.db` at the new path while sending Room
+> to the old one, which is the silent empty database this was written to prevent. A test found that;
+> it was not spotted by reading.
+>
+> Also moved: `aaps-ios.db.lck`, which the shipped build leaves beside the database and this section
+> did not list. It moves best-effort and its failure is not the migration's failure, because it holds
+> no data - but it had to be handled, or the export feature's `UIFileSharingEnabled` would put a
+> stray lock file in the user's Files app.
+>
+> Verified on the simulator against a real database, not only in tests: the four files moved, the
+> rows survived, and `aaps.log` recorded the move. Eleven tests in `IosDatabaseMigrationTest` cover
+> the move, the journal files, the fail-closed path, the partial move that is put back, and the
+> stranded case.
+
+The last open item from the platform parity audit. Everything else from that audit is fixed and
+pushed; this one is yours because only the Apple side can test it, and because the decision it needs
+is about iOS storage policy rather than about shared code.
+
+**Where it is now.** `AppDatabaseBuilder.ios.kt`, `documentsPath()`: `aaps-ios.db` and its `-wal` /
+`-shm` siblings are created in `NSDocumentDirectory`. That directory was not chosen as a policy - the
+KDoc above the function says it was settled while fixing a CI failure, where the directory did not
+exist on a clean runner.
+
+**What actually makes this urgent is not the backup.** The audit filed it as a privacy problem,
+because Documents is included in the iCloud/device backup and nothing calls
+`NSURLIsExcludedFromBackupKey`. On reflection that is the wrong way round: a backup is how an iOS user
+keeps their treatment history when they replace a phone, which is better than Android manages today.
+Do **not** exclude it from backup to "fix" this - that trades a real benefit for a theoretical gain
+the user can already get with Advanced Data Protection.
+
+The hazard is the directory itself, and it works like this:
+
+- `Room.databaseBuilder(name = path)` performs **no existence check**. Point it somewhere with no
+  file and it does not fail - it creates a new, empty, schema-correct database. To the user that is
+  indistinguishable from a fresh install, with the whole treatment history gone and no error anywhere.
+- Documents is one build setting away from being user-visible. `UIFileSharingEnabled` and
+  `LSSupportsOpeningDocumentsInPlace` appear nowhere today (checked `Info.plist` and the pbxproj), so
+  the files are currently safe from the Files app.
+- But `IosPrefsFileInfo` is meant to write preference exports into that same directory, and an export
+  nobody can reach is useless. So whoever finishes that feature will find `UIFileSharingEnabled`, set
+  it, and be right to - at which point a user tidying up their Files app can delete `aaps-ios.db` and
+  get a silent empty database on the next launch.
+
+**What to do.** Move to `NSApplicationSupportDirectory`, which is app-private and still backed up, and
+migrate the three files once. The existing helper already creates the directory when it is missing, so
+that part costs nothing.
+
+**The migration has to fail closed, and this is the whole risk of the change.** If the `.db` did not
+arrive at the new path and a file still exists at the old one, keep using the old path for that launch
+and log loudly. Failing open lands exactly on the silent-empty-database case above. Move rather than
+copy, so it cannot run twice or leave two histories that then diverge. Take `-wal` and `-shm` with it -
+a database file separated from its write-ahead log is not the database.
+
+Do not use `NSCachesDirectory`. iOS evicts it under storage pressure, and combined with the missing
+existence check the app would come back empty on its own.
+
+**One question the Windows side cannot answer, and it decides how carefully this needs reviewing:**
+has any iOS build reached a tester with real data? `git tag -l "ios-testflight-*"` is empty, but the
+release workflow also fires on `workflow_dispatch`, which leaves no tag behind - so the repo does not
+know. Write the migration either way; if the answer is yes, it wants a second pair of eyes.
+
+### While you are in the notification code: the other half of the actions gap
+
+Not a blocker, and smaller. `IosSystemNotificationPlatform.show()` still ignores
+`AapsNotification.actions`, so an alarm's snooze buttons never reach the iOS banner - the user has to
+open the app to answer. The dangerous half is already fixed: a swipe can no longer be taken as an
+answer (see `clearedByDismissal`), because it used to silence an urgent Nightscout alarm, throw away
+the card holding the snooze buttons and never acknowledge Nightscout.
+
+Attaching them properly is a `UNNotificationCategory` per resolved label set, registered before
+posting and routed back by instance key. `IosLoopNotifier` already does exactly this for its "ignore
+for N minutes" buttons and is the worked example. Android cannot be copied here - it suppresses such
+notifications from the tray instead, because its actions are `PendingIntent`s.
+
+## Ready for iOS: the keep-alive checks (2026-11, branch `ios-master-kmp`)
+
+Written by the Windows session. The goal is now a full iOS app, one that runs a pump and the loop, not
+only a follower. The Windows session moves the shared parts; the Apple parts are listed here.
+
+`KeepAliveRunner` (`implementation/src/commonMain/.../maintenance/`) has every check `KeepAliveWorker`
+made every 5 minutes: the pump status and profile check, the pump unreachable alarm, the zero temp
+basal retry, the status upload when the loop does not do it, the clock change check and
+`PeriodicMaintenance`. The Android worker keeps only the WorkManager schedule and its database checks.
+
+What the iOS side has to do:
+
+- **Call `keepAliveRunner.runOnce(minInterval = 4.minutes)` whenever the app is woken** - a Bluetooth
+  event, a reading, the app coming to the front. Calls that come too soon are skipped, and a second
+  call while a pass runs is skipped too, so calling it often is safe.
+- **Then stop calling `periodicMaintenance.start(...)`** in that app. The runner already runs
+  `PeriodicMaintenance`, and both would run the housekeeping twice. A follower that does not run the
+  runner keeps `start` as today.
+- **Find out what wakes the app every 5 minutes.** iOS gives a woken app about 10 s and keeps nothing
+  running. A connected pump wakes it only when the pump sends something. The Carelevo patch is known
+  to send only alarms (0xA1-0xA3), the stop report with auto-resume (0x8A) and the basal restart
+  report (0x88), nothing at a fixed interval. A CGM on Bluetooth sends a reading every 5 minutes, so it
+  is the likely heartbeat. Not decided yet.
+
+The tests are in `androidHostTest` (`KeepAliveRunnerTest`, 36 tests), so they do not run on iOS yet.
+
+**Done on the iOS side (2026-11-20):** `IosStartPlatform.startKeepAlive` runs `keepAliveRunner.runOnce`
+(with `minInterval = 4.minutes`) in a loop that waits on the wall clock in 10 s steps (`delayUntil`),
+for the full app and a client, and no longer calls `periodicMaintenance.start`. A plain `delay` counts
+only the time the phone is awake, so after the phone slept the next pass could be hours late. Still
+open: the 5-minute heartbeat. The plan is the CGM drivers on Bluetooth that come later; until then a
+locked phone runs a pass only when something else wakes the app.
+
+### DONE on the iOS side: `RunningModeExpiryTimer`
+
+`RunningModeExpiryScheduler` is in `plugins/aps/src/commonMain` now. It decides when the end of a
+temporary running mode (loop suspended, pump disconnected) has to run `RunningModeExpiryJob`, and asks a
+`RunningModeExpiryTimer` to run it then. Android's timer is WorkManager.
+
+The mode itself ends on its own time. The job is a safety net: it cancels the zero temp basal that was
+set for the mode, so that insulin does not stay off after it. iOS cannot run code at an exact time
+while the app sleeps, so the iOS timer should run the job late rather than never: a coroutine delay
+while the app is awake, and at the next wake check whether the end has passed and run the job then.
+`AppStartSequence` (below) starts the scheduler, so the iOS graph needs the timer as soon as it runs
+the sequence, follower or not. The desktop's `DesktopRunningModeExpiryTimer` (a coroutine delay) is
+the shape to start from.
+
+**Done (2026-11-19).** `IosRunningModeExpiryTimer`
+(`plugins/aps/src/iosMain/.../loop/runningMode/`) is exactly that: a coroutine delay on the app
+scope, cancelled and re-armed on each `schedule`. It runs the job late rather than never, as asked -
+a delay that fell due while the app was suspended fires on resume. The real net is still
+`RunningModeExpiryScheduler.start()` re-reading the database at the next start, which is what covers
+a delay the system threw away entirely. Five tests in `plugins/aps/src/iosTest/`; the provider throws
+a marker rather than building a real `RunningModeExpiryJob`, which is final and wants five
+collaborators.
+
+### DONE on the iOS side: one start sequence for every app, `AppStartSequence`
+
+`appshell/src/commonMain/.../start/AppStartSequence.kt` is everything `MainApp` did at start, in one
+order: the snackbar fallback, the preference migrations (and the simple mode and temp target defaults
+of a new master), the profile reload, the monthly database vacuum, the plugins and the wait for them,
+the running mode reconciler and expiry scheduler, the profile switch scheduler, automation, the eat
+reminder, the old-record insulin migration, then the version record, the "AAPS started" note, the
+setup notices, the pre-snooze, the keep-alive, `initCompleted()` and `EventAppInitialized`. A platform
+gives only what it alone can do, through `AppStartPlatform`. Android and the desktop run it; iOS does
+not yet. Tests: `AppStartSequenceTest` (16, `androidHostTest`).
+
+What the iOS side has to do to run it:
+
+- **Expose it** in `IosAppGraph` (`val appStartSequence: AppStartSequence`) and bind a
+  `RunningModeExpiryTimer` (see above), or the graph does not compile.
+- **Run it in the background, behind the splash screen.** `IosAppStartup.run()` registers the plugins
+  on the main thread before the first screen, because a view model built before that throws "No pump
+  selected". The sequence does the registration itself, after the migrations, and can take seconds
+  (the vacuum). So `IosClientConfig` has to start with `InitProgress(done = false)`: `AapsAppRoot`
+  then shows the splash and composes nothing that reads the pump until `initCompleted()`. Android
+  works this way. Then call `appStartSequence.run(plugins, platform)` from a coroutine, with the same
+  sorted `contributedPlugins` list.
+- **`AppStartPlatform` for iOS**: `versionCode` from `CFBundleVersion`, `deviceName` from the device
+  model, `startServices()` for what is iOS-only, `startKeepAlive()` = `periodicMaintenance.start(...)`
+  for a follower (the keep-alive runner on wake for a master), `beforeReady()` empty or iOS-only work.
+- **Then remove** from `IosAppStartup` and `startApp` what the sequence does now: the plugin
+  registration and `announceReadyWhenStarted`, `startAutomation`, `preSnoozeAlarms` before
+  `periodicMaintenance.start`, `snackbarNotificationFallback.start()` and `eatReminder.restore()`.
+  `announceReadyWhenStarted` in `core/interfaces` is used only by iOS and can be deleted after. Install
+  `IosNotificationDelegate` before the sequence runs, because the snackbar fallback posts through it.
+- **Run `IosBgQualityCheckWiringTest` and `AppStartSequenceTest`'s scenarios on the simulator** once
+  wired; the migrations and the vacuum have never run on Apple.
+
+**Done (2026-11-19), and the migrations and the vacuum have now run on Apple.** Every item above is
+in place: `IosStartPlatform` (`ios/shell/src/iosMain/.../start/`), `appStartSequence` on
+`IosAppGraph`, `IosClientConfig` starting at `InitProgress(done = false)`, and `IosAppStartup`,
+`PluginRegistry` and `IosAppStartupTest` deleted. `IosNotificationDelegate.install()` had to move
+**above** the sequence, because the snackbar fallback the sequence starts posts through it.
+
+Observed on the simulator, not merely compiled: `Startup VACUUM done: DONE` (1326 changes), the
+old-record insulin migration, `Registered 21 plugins`, `App start finished`, `onEventAppInitialized`,
+the "Identification not set in dev mode" banner from `postSetupNotifications()`, zero uncaught
+exceptions, and a `versionChanges` row written 10 s after start as `RECORD_DELAY` intends.
+
+Async registration is safe because `AapsAppRoot` composes `content` inside
+`AnimatedVisibility(visible = initProgress.done)`, which keeps the subtree out of composition
+entirely until the sequence finishes - so nothing reads the pump early. Android has always worked
+this way.
+
+One caveat: **`AppStartSequenceTest` still has not run on Apple.** `:appshell` has no iOS test source
+set, so its 16 tests remain `androidHostTest` only. What ran on the simulator is the sequence itself,
+through the app, not those tests.
+
+### `IosBgQualityCheck` is gone: iOS uses the real `BgQualityCheckPlugin`
+
+The plugin is in `plugins/constraints/src/commonMain` and registers itself on every platform, as a
+plugin and as `BgQualityCheck`, as it always did on Android, followers included. So the iOS follower
+now shows the doubled or flat readings badge like an Android follower does, and a master iOS app gets
+the LGS fall-back on doubled readings. `IosBgQualityCheck` and its test were deleted;
+`IosBgQualityCheckWiringTest` checks the new wiring and has not run yet.
+
+### The plugin lists a master needs, and `FreeStorage`
+
+`@APS`, `@PumpDriver` and `@NotNSClient` are all in `core/interfaces/src/commonMain` now, so an iOS
+master graph can merge those three plugin lists the way `MetroGraphs` does on Android. `IosAppGraph`
+merges only the unqualified list today.
+
+In the `@APS` list, `StorageConstraintPlugin` (stops the closed loop when the phone is nearly full)
+is in `commonMain` and reads the free space through `FreeStorage`
+(`plugins/constraints/src/commonMain/.../storage/`).
+
+**Done (2026-11-19): `IosFreeStorage` in `plugins/constraints/src/iosMain/.../storage/`.** Four tests
+on the simulator.
+
+**It does not use `NSFileSystemFreeSize`, which is what this section used to recommend.** Follow that
+advice and the plugin misfires: the plain figure reports only what is free right now, while iOS will
+evict gigabytes of purgeable caches to satisfy a write. Against a 200 MB threshold the two disagree
+completely, and the smaller number is not the cautious choice - `StorageConstraintPlugin` turns a low
+answer into `isClosedLoopAllowed = false`, so it would switch closed looping off on a healthy phone.
+It reads `NSURLVolumeAvailableCapacityForImportantUsageKey` instead, which is what the app could
+actually write, and reads the plain figure alongside only to log a line when the two differ by more
+than a tenth. When it cannot measure at all it returns 0 and logs an error: not knowing how much room
+the database has is a fair reason not to run a closed loop, and an invented value would be a silent
+no-op in the one class whose job is to notice a full disk.
+
+A probe of the master graph on iOS found exactly **three** missing bindings, not a wall: `FreeStorage`
+(now done), `@PumpDriver Map<Int, PluginBase>` and `@NotNSClient Map<Int, PluginBase>`. `Loop` and
+`@APS Map` already resolved, and after `IosFreeStorage` the whole `@APS` bucket - loop, openAPS
+engines, constraints - builds for iOS. The remaining two are *unpopulated*, not broken: every pump
+driver, and `VersionChecker` / OpenHumans / Tidepool, are Android-only. `@Multibinds(allowEmpty =
+true)` is what makes an empty bucket legal, with the precedent in `AppRootGraph`.
+
+## Ready for iOS: the encrypted settings store (2026-10, not yet run on Apple)
+
+Written by the Windows session. `IosSp` and `NSUserDefaults` are gone as the settings store. iOS now
+uses the same `EncryptedKeyValueStore` (`shared/impl`) as the desktop: one file, AES-256-GCM, written
+through DataStore's okio storage, which is the only file storage DataStore has on iOS.
+
+- `ios/shell/.../prefs/IosStorage.kt` opens it once, before any graph. The file is
+  `Application Support/aaps/preferences.store`, and that folder is excluded from iCloud and computer
+  backups: the key is `ThisDeviceOnly`, so the file could not be read on another phone anyway.
+- The key is in the Keychain, service `app.aaps.settingsstore`, account `preferences`
+  (`KeychainStoreCipher` in `implementation/src/iosMain`). `Keychain.loadStrict` tells "no key" apart
+  from "the Keychain did not answer", so a locked Keychain never leads to a new key.
+- The first start moves every text, true/false and number value of the app's own defaults domain into
+  the store (`UserDefaultsMigration`), then removes those keys from `NSUserDefaults`. Only once: a
+  flag in `NSUserDefaults` closes the move, because Firebase and iOS keep their own values there and
+  a move on every start took those too (fixed 2026-11-20).
+- A file that does not open with the key shows `StartupFailedScreen` (`appshell`, shared with the
+  desktop) with "Start fresh"; a Keychain that does not answer shows "Try again".
+- Graph tests call `TestStorage.install()` first: a test binary has no Keychain.
+
+Only cross compiled so far. To check on the Mac: `iosSimulatorArm64Test` (new: `EncryptedStoreFileTest`
+in `shared/impl` commonTest on a real file, `KeychainStoreCipherTest`, `UserDefaultsMigrationTest`), the
+framework link, and in the app: an existing install keeps its settings after the update, and a second
+start is clean.
 
 ## Ready for iOS: the Nightscout client
 
@@ -155,7 +417,7 @@ the nine load/upload bodies and all three screens now build for `iosArm64`.
 
 What is still on Android is there because it has to be: the nine `Worker` shims, `NSClientV3Service`
 (wake lock + `START_STICKY`), `SocketIoNsSocket`, `JsonBridge` (org.json), `StoreDataForDbImpl`,
-`NSAlarmObject`, and the Android halves of the two ports below.
+and the Android halves of the two ports below.
 
 ### Three interfaces need an iOS implementation
 
@@ -164,7 +426,7 @@ Nothing else blocks the NS client on iOS. All three are in
 
 | interface | what it does | iOS side |
 |---|---|---|
-| `NsSocket` | one Nightscout websocket namespace. `on(event, listener)`, `connect`, `close`, `emitWithAck`, `emitAlarmAck`. Payloads cross as **JSON text**, so no socket.io types leak | a Ktor websocket client. `SocketIoNsSocket` shows the exact event names and the ack shape |
+| `NsSocket` | one Nightscout websocket namespace. `on(event, listener)`, `connect`, `close`, `emitWithAck`. Payloads cross as **JSON text**, so no socket.io types leak | a Ktor websocket client. `SocketIoNsSocket` shows the exact event names and the ack shape |
 | `NsLoadExecutor` | runs the load round: `runChain(steps)`, `runReplacing`, `runDetached`, `cancel`, `isRunning`, `idle` | a coroutine sequence over `NsLoadStep`, calling the shared `XxxRunner` for each step. `CoroutineCalculationExecutor` in `:workflow` is the same shape |
 | `NsConnection` | owns the connection's lifetime: `start`, `stop`, `connected`, `socketConnected`, `hasLiveSocket` | **needs a product decision first - see below** |
 
@@ -231,20 +493,24 @@ Collected so nobody pays for them twice. All were found by tests or a crash, not
 
 ## Open
 
-### Six bindings stand between the NS client and iOS
+### DONE: nothing stands between the NS client and iOS any more
 
-Re-measured with the probe procedure above, against the current tree. The earlier list of twelve was
-out of date in both directions - some entries had been cleared, and two of the claims in it were
-wrong. What is actually left:
+**Re-measured 2026-11-19.** This section was called "Six bindings stand between the NS client and
+iOS". Five of the six are done and the sixth is deliberate, so the list below is a record rather
+than work. `UiInteraction` was the last one, cleared by step 6 of `_docs/PUMP_DESIGN.md`.
+
+It is kept because the corrections under the table are still worth reading: two of the entries the
+earlier list of twelve named as missing were never missing at all, for a reason that will happen
+again.
 
 | Missing binding | Whose | Note |
 |---|---|---|
-| `Autotune` | yours | 3 methods, but the Android class is portable Kotlin computation, not platform. Worth porting rather than stubbing - a no-op would quietly do nothing when a user runs it. |
-| `ExportPasswordDataStore` | yours | see the request section above |
-| `ImportExportPrefs` | yours | 37 methods, document picker on both sides |
-| `IobCobCalculator` | yours | still needs a home outside `:app` |
-| `UiInteraction` | shared | the interface is in commonMain already; only `UiInteractionImpl` is in `:app`. The iOS side is ours and is being written - see below. |
-| `NsSocketFactory` | ours | wiring only, see the gaps section |
+| ~~`Autotune`~~ | done | `AutotunePlugin` is common code and registers itself on every platform; iOS supplies only `IosAutotuneFileStore` (`Documents/autotune`, zip written by `StoredZip`). `IosAutotune` is deleted. Compiled for iOS, not yet run on the simulator (2026-11-15). |
+| ~~`ExportPasswordDataStore`~~ | done | Shared `ExportPasswordDataStoreImpl` is in commonMain and the iOS half is `IosExportPasswordPlatform`. This section already says so further down ("`ExportPasswordDataStore` - iOS side done"); the table simply was not updated. Checked 2026-09-21. |
+| ~~`ImportExportPrefs`~~ | done | `LocalImportExportPrefs` in commonMain serves iOS and desktop; settings export and import were run end to end on the simulator, including Google Drive. A document picker is still missing, but that is a directory-chooser gap, not a missing binding. Checked 2026-09-21. |
+| ~~`IobCobCalculator`~~ | done | `IobCobCalculatorPlugin` is in `plugins/main/src/commonMain` now, and iOS builds it through `ClientHistoryWindowGraph` (shared with desktop). The "needs a home outside :app" problem is solved. Checked 2026-09-21. |
+| ~~`UiInteraction`~~ | done | There is no iOS implementation any more, and that is the fix rather than a gap. `runAlarm` raises a `Alert` with `AlertLifetime.EVENT`, so the app's own alarms are cards in the notification list like a pump's alert, and the one implementation - `app.aaps.implementation.ui.UiInteractionImpl` in commonMain - serves both platforms. `IosUiInteraction`, whose `runAlarm` only wrote a line in the log, is deleted. The two `KClass` members that had no iOS meaning are `AndroidActivities` now. Step 6 of `_docs/PUMP_DESIGN.md`, 2026-11-19. |
+| `NsSocketFactory` | ours, by design | Correct as written, and not a missing class: there is deliberately no `IosNsSocketFactory`. The implementation is Swift and enters as a factory parameter at start up. Checked 2026-09-21. |
 
 **Correction to what this section used to say.** It listed `BolusWizard`, `QuickWizard`,
 `RunningModeGuard`, `L` and `BolusProgressData` as having "no Kotlin implementation anywhere, and
@@ -268,6 +534,13 @@ implementation.
 
 ### Three dependency cycles, and why Android never sees them
 
+> **Still true, and now evidenced rather than argued (2026-09-21).** A Metro cycle fails the graph
+> at compile time, so it cannot be present in a build that works. At `7e303d9bb5` the iOS graph
+> compiles, links into `AapsShared.framework` and runs 714 tests green, which means all three are
+> genuinely broken by the `Provider` indirection described below. `TriggerFactory` still carries the
+> comment naming the `BtConnectionSource` cycle it breaks. Expect more of these, as this section
+> says - the reasoning holds.
+
 Worth knowing, because each one is a place where Android's platform machinery is quietly acting as
 an injection boundary and iOS has nothing in that role. All three are fixed on the iOS side with a
 `Provider`, the same tool `TriggerFactory` already uses in commonMain.
@@ -288,6 +561,11 @@ iOS. Anywhere Android hands construction to the framework - a `Service`, a `Broa
 
 ### `BtConnectionSource` no longer needs an iOS class
 
+> **Verified 2026-09-21.** No `IosBtConnectionSource` file exists anywhere in the tree, and
+> `AutomationRuntime` in commonMain carries the binding
+> (`(AppScope::class, binding = binding<BtConnectionSource>())`). Accurate as
+> written.
+
 `IosBtConnectionSource` is deleted. Once `AutomationRuntime` moved to commonMain it began
 contributing `BtConnectionSource` itself, which made two bindings on iOS and failed the graph. The
 shared one already gives the right answer there: its buffer is filled from `EventBTChange` on the
@@ -295,6 +573,101 @@ bus, and nothing posts that event on iOS, so the list stays empty without a seco
 step. The behaviour is unchanged and still documented in the gaps section.
 
 ## Ready for Android: what the iOS side has built
+
+### Worth knowing: Google deprecates the loopback redirect for the Android and iOS client types
+
+Not a bug, not caused by any recent change, and not urgent - but all three platforms now depend on it,
+so it should be a known risk rather than a surprise.
+
+Google's native-app OAuth guide says the loopback redirect
+(`http://localhost:PORT`) is **deprecated for the Android, Chrome app and iOS OAuth client types**,
+and supported for **Desktop app** clients on macOS, Linux and Windows. The related out-of-band
+copy/paste flow is already discontinued outright.
+
+AAPS uses one client id on every platform against `http://localhost:8080/oauth/callback`. By
+elimination it must be registered as a **Desktop app** client: an Android client type cannot use
+loopback at all, and would be tied to a package name and signing certificate, which would make it
+unusable from iOS and the desktop. A Desktop-type client is accepted whatever device presents it,
+which is why Android has worked for years and why the iOS sign in succeeded.
+
+So nothing is broken. What is worth doing is confirming the registered client type in the Cloud
+console, because that single fact decides whether this is a non-issue or a thing to plan for. Nobody
+on either session can see it from the code.
+
+Google's error guide also settles the 403 question in the shared client's favour: 401 is invalid
+credentials and should be answered by refreshing first, while 403 is permission and quota
+(`rateLimitExceeded`, `storageQuotaExceeded`, `insufficientFilePermissions`) and is **not** token
+expiry. `GoogleDriveManager` used to treat 403 as a dead sign in, so a full Drive or a rate limit
+signed the user out; the shared client does not.
+
+### Two things the Windows session found in the Drive merge
+
+Written back for the macOS session. Both are fixed; neither was visible from your side.
+
+**`IosGoogleDriveProvider` was dropping the forced token refresh.** It passed
+`accessToken = { tokenClient.validAccessToken() }`, which compiles - the lambda's `it` is the
+`forceRefresh` flag and is simply unused - so the retry a 401 triggers re-sent the *same* stale token,
+was refused again, and cleared the sign in. That is exactly the clock-skew bug the retry was added to
+prevent, reintroduced at the construction site. `GoogleDriveProviderTest` could not see it because it
+builds its own wiring rather than using the platform class.
+
+The construction is shared now: `googleDriveProvider()` in `commonMain` takes the engine and does the
+rest, so `IosGoogleDriveProvider` and `DesktopGoogleDriveProvider` are one line of engine choice each,
+and the client id is stated once. `GoogleDriveProviderFactoryTest` covers it and fails if the flag is
+dropped again - verified by putting the bug back.
+
+**Moving `CloudDirectoryManagerImpl` to `commonMain` broke the desktop build.** It carries
+`@ContributesBinding(AppScope::class)`, so it collided with `DesktopCloudDirectoryManager`
+(`[Metro/DuplicateBinding]`), and desktop contributed no `CloudStorageProvider`
+(`[Metro/MissingBinding]`). Both are `:desktop:shell` compile errors, which the macOS session never
+builds. Worth remembering: **a commonMain class with a contributed binding lands on all three shells
+at once.** Desktop is fixed - the stub is deleted and it runs the real shared manager.
+
+### Google Drive: the shared client is proven, Android is the last one not using it
+
+`GoogleDriveManager` in `implementation/androidMain` is 1400 lines, and everything it does now
+exists in `commonMain` and has been run against a real Google account from an iPhone. Moving Android
+onto it is the last piece of the Drive work, and the only reason it has not been done from the macOS
+session is that **an Android change cannot be runtime-tested there** - the SDK is installed but there
+is no system image or AVD, and the behaviour at risk is user-facing.
+
+What already exists, all shared and tested on Android, desktop and iOS:
+
+- `GoogleAuthRequest` (PKCE, pinned to the RFC 7636 vector), `GoogleTokenStore`/`GoogleTokenClient`,
+  `GoogleDriveApi` and `GoogleDriveProvider` - about 65 tests, all against Ktor's mock engine, so
+  they run with no network and no account.
+- `JvmAuthRedirectListener` in `jvmSharedMain` - the loopback socket, already compiled into the
+  Android target. `AndroidAuthRedirectListener` is a one-line binding, the way `IosAuthRedirectListener`
+  is.
+- `OAuthCallback` and `ExportMetadata`, which Android already uses.
+
+What Android still needs:
+
+1. An `AuthBrowser` - a Custom Tab. **Not** the plain "open a link" opener: the sign in ends with a
+   redirect to a port this app is listening on, and a browser that switches away lets the OS suspend
+   the app and take the listener with it. Android is more forgiving than iOS here, but the shape is
+   the same and the interface's KDoc explains it.
+2. Construction, contributed into the `CloudStorageProvider` set. `IosGoogleDriveProvider` is thirty
+   lines and is the worked example.
+3. The behaviour `GoogleDriveManager` has and the shared provider does not: it raises **user-visible
+   notifications** on connection errors and pulls resource strings for them, where the shared one
+   keeps an in-memory flag and lets the caller decide what to show. That is the part worth reviewing
+   rather than porting mechanically - it is the only real behaviour difference, and it is the reason
+   a straight swap is not obviously safe for existing users.
+
+Three traps already paid for on the iOS side, all fixed in shared code, none of them obvious:
+
+- **Stored key names must be the ones Android already writes.** A name invented for the folder
+  (`google_drive_selected_folder_id` instead of `google_drive_folder_id`) kept the user signed in and
+  silently lost the folder they chose, so the next export went to the root of their Drive.
+  `GoogleDriveProviderTest` now asserts the *complete* set of stored names, not individual ones -
+  checking three of them is what let the fourth through.
+- **A 401 is not always a dead sign in.** It often just means the access token went stale early, so
+  it is retried with a forced refresh before the credentials are cleared.
+- **The sign in wait was sixty seconds.** That expires while a person is still typing a password, and
+  when it does the listener closes, so the redirect that arrives a moment later hits a dead port. It
+  is `AUTH_WAIT_MS` now, five minutes, shared - Android had the same bug, less visibly.
+
 
 - **`NsLoadExecutor` is done** - `CoroutineNsLoadExecutor` in `plugins/sync/iosMain`. The nine steps
   run as a coroutine sequence under one `Job`, so a new round replaces one in flight. Two details
@@ -306,11 +679,21 @@ step. The behaviour is unchanged and still documented in the gaps section.
   Android, so both platforms speak to Nightscout the same way. It is added through Swift Package
   Manager - the first external dependency in the iOS app - and the Kotlin side never mentions
   socket.io, because `NsSocket` was already exported as an Obj-C protocol for Swift to conform to.
-- **`IosForegroundWatcher`** drives start/stop from the app lifecycle, closing the socket inside a
-  background task assertion so it is not cut mid-frame.
+- **`IosForegroundWatcher` exists but is wired to nothing.** It was written to drive start/stop from
+  the app lifecycle, closing the socket inside a background task assertion so it is not cut
+  mid-frame. Nothing constructs it, so no lifecycle event reaches the Nightscout connection today.
+  Its KDoc explains why it must not be wired as written: closing the socket on backgrounding is only
+  safe if something reopens it, and the REST polling fallback its design assumed does not exist.
 
 
-Nothing right now.
+- **A dropped websocket may never be noticed on iOS.** The catch-up itself is shared and correct - a
+  connect clears `initialLoadFinished` and refetches the missed window from the persisted high-water
+  mark, verified on Android. What iOS lacks is anything that makes the connect happen: the process is
+  suspended in the background (no `UIBackgroundModes`, no `BGTaskScheduler`), the foreground watcher
+  above is inert, and the connectivity trigger only fires when `ReceiverDelegate`'s allowed verdict
+  flips, not on every network change. Recovery therefore rests entirely on socket.io-client-swift's
+  own reconnect surviving suspension, which is unverified. A shared watchdog - force a load when
+  `connected` has been false for longer than N - would close this on every platform.
 
 ## Two iOS behaviours a user would notice
 
@@ -379,26 +762,42 @@ Not blockers, and not for the Windows session to fix. Listed so nobody is surpri
   `socket.io-client-java` Android uses, which is what keeps both platforms speaking to Nightscout
   identically. The graph has to take it as a factory parameter from the app at start up.
 
-- `IosSystemNotificationPlatform.setAudibleAlarm` only logs, so **an urgent alarm makes no sound on
-  iOS today**. There are two separate paths and they are easy to confuse:
-  - *While the app is alive* - an `AVAudioPlayer` on an `AVAudioSession` with category `.playback`,
-    which ignores the hardware mute switch. **No entitlement needed.** This is the counterpart of
-    `AlarmSoundPlayerImpl`, and it is the missing piece: writing an iOS `AlarmSoundPlayer` and
-    driving it from `setAudibleAlarm` would make alarms work whenever AAPS is running. The four
-    sounds live in `core/ui/res/raw` as Android resources, so they would first have to reach the iOS
-    bundle.
+- **FIXED, and this entry used to say the opposite.** Until 2026-09-21 this said `setAudibleAlarm`
+  only logs and that an urgent alarm makes no sound on iOS. That is no longer true, and reading it
+  as current would mean either redoing finished work or shipping an URGENT notification believing it
+  will be silent. `IosSystemNotificationPlatform.setAudibleAlarm` drives
+  `alarmSoundPlayer.play/stop`, guarded on `instanceKey == soundingKey` so a second alarm does not
+  cut the first off. `IosAlarmSoundPlayer` is real `AVFAudio.AVAudioPlayer`: it resolves the sound
+  with `NSBundle.mainBundle.URLForResource(..., withExtension = "mp3")`, sets `numberOfLoops = -1`
+  for a continuous alarm, ramps the volume, and logs diagnostics when `AVAudioPlayer` refuses to
+  start. Last changed `e1fa702fc3`, 2026-09-11. Verified by reading the code at `7e303d9bb5`.
+  Only the second path below is still a project decision:
   - *While the app is not running* - only a Critical Alerts entitlement lets a notification break
     through silent and Focus. Apple grants it to medical apps on application. This is a project
     decision, not code.
 
   Earlier notes here said the entitlement was the only route. That was wrong: it is the only route
   for a notification-delivered alarm, not for one the app plays itself.
+
+  **The gap between those two was open until 2026-11-19 and is now closed.** "While the app is not
+  running" is not only the suspended case: the ramping player cannot start *at all* while the app is
+  in the background, because `AVAudioSession` needs the process running and AAPS has no `audio`
+  background mode. So the common case - a phone in a pocket - got no sound from either path, since
+  every notification was posted silently on purpose. `IosSystemNotificationPlatform` now attaches
+  `UNNotificationSound.defaultSound()` to a notification that carries an `AlarmSound` while no AAPS
+  screen is in front (`audibleInBackground`), and starts the ramping player when the app comes to the
+  front with an alarm still ringing (`onAppForeground`) - which the registry never did on its own,
+  because `refreshAlarmSound` only calls `setAudibleAlarm` when the *top* alarm changes. A default
+  notification sound is one shot rather than a ramp, and Focus still applies unless
+  `AlertOverrideDoNotDisturb` is on, so the entitlement above remains the only way to break through
+  silent mode. What changed is that silence is no longer the default outcome.
 - `IosSystemNotificationPlatform.onDismissed` **is** wired now. Two things were needed and either
   one missing makes it silently never fire: a delegate on the shared centre, held in a property
   because that slot is weak, and a `UNNotificationCategory` carrying `customDismissAction`, without
-  which iOS reports taps but not dismissals. The one caveat left is that it calls
-  `setNotificationCategories` with only its own category, so it would clobber categories registered
-  elsewhere - nothing else registers any today.
+  which iOS reports taps but not dismissals. That caveat is now fixed: categories are
+  accumulated by `IosNotificationDelegate` (`core/interfaces/src/iosMain/.../notifications/`) and
+  registered together, because `setNotificationCategories` replaces the whole set and iOS gives the
+  app only one delegate slot. Register through it rather than calling the centre directly.
 - **The pairing PIN is not protected from screenshots on iOS.** `blockScreenshotsWhileVisible()`
   (`plugins/sync/.../clientcontrol/compose/ScreenshotBlocking.kt`) is an `expect` that returns
   whether the platform really blocked capture. Android applies `FLAG_SECURE` and returns true; the
@@ -451,7 +850,11 @@ behind it, written for `IosSecureEncrypt` and directly reusable here.
 `ImportExportPrefs` is a separate matter - 37 methods, document picker work on both sides - and is
 not being asked for here.
 
-### For the iOS side: none of `:ios:shell`'s eleven tests has ever run
+### FIXED: none of `:ios:shell`'s eleven tests had ever run
+
+Fixed since this was written. `:ios:shell` now runs in `.github/workflows/ios-ci.yml` and reports
+**88 tests** on the simulator. The account below is kept because the shape of the hole came back
+twice more, in a form the fix did not cover - see the note at the end of this section.
 
 Raised rather than fixed, because it is your workflow and only your CI can prove the change works.
 
@@ -500,6 +903,41 @@ return to running nothing. The compile side is already fine from here:
 `:ios:shell:compileKotlinIosArm64`, `compileKotlinIosSimulatorArm64` and
 `compileTestKotlinIosSimulatorArm64` all pass on Windows, so the sources are real and only
 execution is missing.
+
+### The same hole came back twice, in a form the fix did not cover (2026-11-19)
+
+That fix watched `iosTest` source sets. Both of the next two escapes were `commonTest`:
+
+- **Ten modules had a populated `commonTest` and were absent from the run step**, so their shared
+  tests ran on the JVM only: `ui`, `database:impl`, `database:persistence`, `workflow`,
+  `shared:impl`, `shared:clientbindings`, `core:ui`, `core:objects`, `core:utils` and
+  `pump:carelevo`. All ten pass on Apple - 339 tests, 0 failures - so nothing was broken; the point
+  is that nothing would have said so if something had been. `:ui` was among them, and its
+  `DiacriticsTest` is the only thing that makes "the same search matches on both platforms" true
+  rather than assumed.
+- **`:core:keys` was in the run step but not in the `check()` list**, and its task is `SKIPPED`
+  because its only tests are `androidHostTest`. Listing it read as Apple coverage it never had.
+
+Both are fixed, and so is the cause: the auto-guard now finds `commonTest` as well as `iosTest`, and
+skips a module that does not build for iOS (no `kmp-android-library`, no declared iOS target) so a
+`commonTest` in a JVM-only module cannot fail it. Keep the run step and the `check()` list in the
+same order - they are compared by eye, and that is how `:core:nssdk` came to run without being
+checked.
+
+**And a third time, through the guard itself (same day).** `:pump:carelevo:protocol` has a populated
+`commonTest` (`DoseEncodingTest`, which checks the bytes a bolus is encoded into) and was in neither
+list. The auto-guard did not catch it either, and that is the part worth remembering: it searched
+with `find . -maxdepth 4`, and a nested module puts its source set at
+`pump/carelevo/protocol/src/commonTest`, one level deeper than every other module in the repo. So
+the step written to make this hole impossible had a hole of exactly the same shape. It is
+`-maxdepth 5` now, and the derived list and the two hand lists agree at 20 modules. If a module is
+ever nested deeper than that, raise it again rather than adding the module by hand - the hand lists
+are the thing that keeps failing.
+
+**A cast warning in that batch is not a bug.** `ui/src/iosMain/.../Diacritics.ios.kt` compiles with
+"This cast can never succeed" on `(this as NSString)`. That cast is the Kotlin/Native bridge between
+mapped types and converts at run time; `DiacriticsTest` passes on `iosSimulatorArm64`, Czech and the
+Turkish capital-I case included. It carries `@Suppress("CAST_NEVER_SUCCEEDS")` now. Do not "fix" it.
 
 ## Done, with one thing you did not have visibility of
 
@@ -566,16 +1004,44 @@ iOS and the JVM desktop target from the one source, unchanged apart from that pa
 `:ios:shell:compileKotlinIosArm64` is green without it, so the binding really is satisfied by the
 shared class.
 
-### What `AapsAppRoot` still needs beyond that
+### DONE: `AapsAppRoot` is hosted on iOS, and a master graph resolves as well
 
-`ClientControlActionDispatcher` resolves, but pulling it in drags every remaining blocker with it -
-`Autotune`, `ExportPasswordDataStore`, `ImportExportPrefs`, `IobCobCalculator`, `NsSocketFactory`
-and `UiInteraction` - because it reaches the loop and the NS client. So hosting the real Compose
-root on iOS is gated on that whole set, not on any single one.
+This section used to say that pulling in `ClientControlActionDispatcher` drags every remaining
+blocker with it, so hosting the real Compose root on iOS was gated on the whole set. Do not plan
+from that. `AapsAppRoot` is called in `ios/shell/.../ui/AapsAppHost.kt`, and
+`ClientControlActionDispatcher` is one of the accessors on `IosAppGraph`.
 
-`ExportPasswordDataStore` is worth pulling forward in that list: `AapsAppRoot` takes it directly, so
-it is now on the path to running the real UI on iOS rather than only affecting the export screen.
-The request for it is in the section above.
+**Measured 2026-11-19 with the probe procedure above, and the answer is wider than this section.**
+Nothing a *master* build needs is missing either. `IosProbeGraph` was given accessors for `Loop`,
+`LoopPlugin`, the three openAPS plugins, `CommandQueue`, `CarelevoPumpPlugin`, `ObjectivesPlugin`,
+`StorageConstraintPlugin`, `IobCobCalculator` and the `@APS` plugin map, and
+`:ios:shell:compileKotlinIosSimulatorArm64` was green. The one binding it reported, `PumpEmulators`,
+was a gap in the probe and not in the app - `IosAppGraph` already provides it - so the probe needs
+that one provider copied in before it can answer this question again.
+
+So what kept iOS a follower was not a missing implementation. It was three fixed answers in
+`IosClientConfig` - `APS = false`, `PUMPDRIVERS = false`, `AAPSCLIENT = true` - and what read them.
+
+**Done the same day: the `AAPS` target is the full app.** `IosClientConfig` now reads which build it
+is from the bundle identifier (`flavorFor`), with the same expressions as Android's `ConfigImpl`, and
+`AapsAppHost` merges the `@APS` and `@PumpDriver` buckets only when the build asks for them. CareLevo
+was fully wired through `CarelevoIosRegistration` already and was invisible for that reason alone.
+`IosAppGraph` gained the `@APS` accessor it never had. On iOS that bucket holds two plugins of three:
+`SignatureVerifierPlugin` is Android-only, and whether the full app should have an equivalent is not
+decided.
+
+Reading the code rather than the lists turned up one gate that would have been skipped:
+`isEngineeringModeOrRelease()` was a fixed `true`, which is right for a follower and wrong for the full
+app - `SafetyPlugin` uses it to keep a development build from closing the loop. It follows Android now.
+
+An earlier version of this section said three entries filed as deliberate would become bugs once
+`AAPSCLIENT` was false. Two of the three were already solved: `IosSceneExpiryScheduler` is a real
+implementation, and the shared `AppStartSequence` waits for plugin start off the main thread. The one
+real gap on the full app is the keep-alive section above - nothing on iOS calls `KeepAliveRunner`, so
+there is no pump-unreachable alarm yet. `_docs/ios_todo.md` section 2 keeps the current list.
+
+**A resolving graph is not a working app.** The probe proves Metro can build these objects. It says
+nothing about whether the loop runs, the patch connects, or the UI offers either.
 
 ## Fixed on the iOS side: `is24HourClock` answered wrongly in Traditional Chinese
 
@@ -588,9 +1054,20 @@ answered "24 hour" and a Traditional Chinese user with the "24-Hour Time" switch
 been given a 24 hour picker on the profile activation screen.
 
 It now reads the hour field instead, which the Unicode standard fixes rather than the locale: `h`
-and `K` count to twelve, `H` and `k` count to twenty four. The parser is `usesTwelveHourClock` in
-`core/ui/src/iosMain/.../ClockPattern.kt`, kept apart from the composable so it can be tested, and
-it skips quoted literals so the `'h'` in a pattern like `HH'h'mm` is not mistaken for a field.
+and `K` count to twelve, `H` and `k` count to twenty four. The parser is `usesTwelveHourClock`, kept
+apart from the composable so it can be tested, and it skips quoted literals so the `'h'` in a pattern
+like `HH'h'mm` is not mistaken for a field.
+
+**Since this was written, the Windows side found the same bug a second time and moved the parser.**
+`DateFormatPlatform` asks the same question for `DateUtil`, and `IosDateFormatPlatform` still used the
+AM/PM reading - so iOS gave two different answers at once, printing `HH:mm` next to a twelve hour
+picker on a `zh-Hant` phone. The JVM had a third copy of the parse, written out again. There is now one
+implementation, in `core/interfaces/src/commonMain/.../utils/ClockPattern.kt`, used by the theme on
+both iOS and desktop and by `DateFormatPlatform` on iOS and the JVM. `:core:interfaces` is the lowest
+module `:core:ui` and `:shared:impl` already share, so this needed no new dependency. The tests moved
+with it, and the live `zh_TW` case now covers the `j` template that `IosDateFormatPlatform` asks for as
+well as the short-time pattern the theme uses - they are different formatter calls, which is how the
+two answers were allowed to disagree.
 
 Found by running the real formatter over 40 locales and comparing the two readings, not by
 inspection - `zh_TW` was the only disagreement, and nothing but running it would have shown that.
@@ -614,11 +1091,15 @@ The tests check three reference hashes produced independently with Python's `hma
 than by running this code, so they would catch the salt and the message being swapped - a mistake
 that a round trip test cannot see, because it is symmetric.
 
-**`IosPluginPermissions`** (`implementation/src/iosMain/.../plugin/`) returns empty from both
-methods, which is what `PluginPermissionsImpl`'s own docs already predicted. It asks the plugins
-first and logs an error if any of them declares a group, so the emptiness stays a checked fact
-rather than an assumption: today every source is empty on iOS - `bluetoothPermissionGroup()` is
-null, `IosLocationPermissions` returns nothing, and the rest are androidMain.
+**`IosPluginPermissions`** (`implementation/src/iosMain/.../plugin/`) used to return empty from both
+methods, on the idea that iOS has nothing to list. That was wrong in the way that matters: iOS asks
+the user itself, but the answer can be read at any time, and a refusal is silent - refused
+notifications meant alarms that never showed, with nothing on screen to say so. Since 2026-11-20 it
+lists notifications always, Bluetooth from every enabled pump (`bluetoothPermissionGroup()` now
+returns a group with `IosPermission.BLUETOOTH`) and location while automation uses a location
+trigger, reads their state through `IosPermissionStatus`, and the shell shows the shared
+`PermissionsSheet`. "Grant" asks iOS once and after a refusal opens the app's page in Settings.
+Notifications are asked for at the first start, so a first alarm in the background is not lost.
 
 ### One gap this opened: `PrefsFileInfo.listPreferenceFiles` is empty on iOS
 
@@ -640,10 +1121,19 @@ Checked the rest of the tree while there: the only other `kotlin.random.Random` 
 pump serial number and a date helper, neither of which is security.
 
 
-## Before anyone writes `IosUiInteraction`: the alarm owner tag is a trap
+## HISTORY: the alarm owner tag was a trap, and the trap is gone
 
-Not a live bug - nothing on iOS plays with `OWNER_FULLSCREEN` today - but the next person to write
-`UiInteraction.runAlarm` for iOS will walk into it, so it is written down before that happens.
+Nothing on iOS ever played with `OWNER_FULLSCREEN`, and nothing anywhere does now: the tag is
+deleted. This was written as a warning for whoever wrote `UiInteraction.runAlarm` for iOS. Nobody
+had to in the end, because step 6 made `runAlarm` shared code over `Alerts`.
+
+**This is history now, and the answer was route 1.** Step 6 of `_docs/PUMP_DESIGN.md` landed on
+2026-11-19: every alarm is a card, the registry under `OWNER_INTERNAL` is the only sound owner, and
+the alarm screen is a *view* of the sounding card rather than a second owner. `OWNER_FULLSCREEN` is
+deleted, so the trap below can no longer be walked into. The title problem at the end of this
+section is answered too: a card carries its own `alarmTitle`, which the system notification and the
+watch both use. The account is kept because it explains why the other route was tempting - and
+because the same shape will come up again on the next platform.
 
 `AlarmSoundPlayer` records who started a sound. Two owners exist: `OWNER_INTERNAL`, used by the
 notification registry through `setAudibleAlarm`, and `OWNER_FULLSCREEN`, used by Android's
@@ -654,8 +1144,11 @@ notification registry through `setAudibleAlarm`, and `OWNER_FULLSCREEN`, used by
 
 - `AndroidSystemNotificationPlatform.cancelAll()` calls `alarmNotificationManager().cancelAlarm()`,
   which stops the **`OWNER_FULLSCREEN`** audio and cancels the notification.
-- `IosSystemNotificationPlatform.cancelAll()` only removes pending and delivered notifications.
-  Nothing on the iOS side stops `OWNER_FULLSCREEN`, because nothing starts it.
+- `IosSystemNotificationPlatform.cancelAll()` removes only the delivered notifications it posted
+  itself, matched by the instance-key parse. Nothing on the iOS side stops `OWNER_FULLSCREEN`,
+  because nothing starts it. (It used to call `removeAllPendingNotificationRequests()` as well,
+  which deleted the scheduled automation reminders - they share the `aaps-` prefix. Whatever
+  `runAlarm` ends up doing, it must not widen this back out.)
 
 So an iOS `runAlarm` that plays with `OWNER_FULLSCREEN` would produce a **ramping alarm that
 `stopAlarm` cannot silence**. In a medical app that is the worse of the two failure directions, and
@@ -824,9 +1317,10 @@ at, which is most of what `IosExportPasswordPlatformTest` covers.
 
 Both cost a false alarm today, so they are worth writing down even though neither is ours:
 
-- `SerialIOThreadTest.testThreadLifecycle` (`:pump:danar`, unit) failed one full gate run and passed
+- `SerialIOThreadTest.testThreadLifecycle` (`:pump:dana:danar`, unit) failed one full gate run and passed
   the four runs after it, on a tree whose only changes were iOS files.
-- `EquilEmulatorActivationTest.activatedPod_readsCancelsAndTogglesMode` (instrumented, CI shard C)
+- `EquilEmulatorActivationTest.activatedPod_readsCancelsAndTogglesMode` (instrumented, CI shard C; the
+  class was removed 2026-11-08, its checks are in `EquilScenarioTest` and `EquilUiTest`)
   failed on a push whose only non-desktop change was a markdown file and a test moving between source
   sets. Build 41072 on `kmp` failed the DanaRS instrumented shard the same way, on an About-dialog
   commit.
@@ -876,7 +1370,7 @@ UI to act on. The prompting lives in `ProtectionHost`, which is a different ques
 
 **The trap: moving the impl alone would make iOS worse, not better.** `IosProtectionCheck` currently
 grants everything, which is wrong but at least passable while iOS reaches no pump. The real impl
-publishes to `pendingRequest` / `pendingAuthRequest` and waits for a host to call back. `AapsAppRoot`
+publishes to `pendingAuthRequest` and waits for a host to call back. `AapsAppRoot`
 places `PasswordCheckHost` but **not** `ProtectionHost` - only `ComposeMainActivity` does. So on iOS
 the request would be published, nothing would render it, and the callback would never fire: every
 protected action would hang rather than be granted or refused. That is worse than either.
@@ -982,9 +1476,14 @@ behaviour at error teaches a reader to ignore the level that matters.
 
 `IosHistoryScope` used to throw on every property - the right placeholder, because handing back the
 app's calculation objects would have satisfied the types and let browsing history rewrite the state
-the loop calculates on. It is real now: `IosHistoryWindowGraph` is a `@GraphExtension` with its own
+the loop calculates on. It is real now: `ClientHistoryWindowGraph` is a `@GraphExtension` with its own
 scope, the counterpart of `HistoryWindowGraph`, so each window owns its calculator, cache, signals
 and overview data while sharing the database and preferences with the app.
+
+It started as `IosHistoryWindowGraph` and `IosHistoryScope` in `:ios:shell`. Both moved to
+`:shared:clientbindings` as `ClientHistoryWindowGraph` and `ClientHistoryScope` when desktop needed
+the same thing, so there is one copy for the two shells. Each shell still states its own
+`historyWindowFactory` accessor.
 
 Verified on the simulator - the History Browser opens, with the date picker, day navigation and the
 BG, IOB/BAS and COB graphs. `IosHistoryWindowScopingTest` pins the isolation by identity rather than
@@ -1002,7 +1501,8 @@ missing binding, which is how it first failed.
 object graph touched `UNUserNotificationCenter`, which throws `bundleProxyForCurrentProcess is nil`
 outside an app bundle. The whole app graph therefore could not be built in a test, which is how this
 surfaced: a history scoping test died on a notification API it never meant to use. `install()` is now
-called once from `aapsAppViewController`, and registering only records. Declaring what a category is,
+called once from `startAapsApp` (at `App.init`, before launching ends, as Apple asks of a notification
+delegate), and registering only records. Declaring what a category is,
 and claiming a process-wide delegate slot, are different acts and only one of them needs an app.
 
 
@@ -1111,7 +1611,7 @@ code rather than written twice. It should be deleted from both the day the Main 
   Android half - channel, dismiss `BroadcastReceiver`, `NotificationCompat`, `PendingIntent` - and
   makes the three way decision the old class made inline: URGENT **with a sound** is posted silently,
   because `AlarmSoundPlayer` owns the ramping audio; anything else is shown only when
-  `AlertUrgentAsAndroidNotification` is set **and** there are no actions; otherwise nothing.
+  `AlertCardsInNotificationBar` is set **and** there are no actions; otherwise nothing.
   `NotificationManagerImpl` is deleted and `CommonNotificationManager` is bound on both platforms.
   Notes for whoever reads this next:
   - the `show(notification, title)` shape is what made it possible. A signature naming a subset of
@@ -1193,6 +1693,19 @@ not-Android concern, and two identical copies in two shells is how the two quiet
 One small change: the runners are `() -> T` lambdas rather than `Provider<T>`, so `:workflow` keeps
 no dependency on a DI library. Each shell passes `{ provider() }`. The KDoc explaining the cycle is
 yours, kept as it was.
+
+**Update 2026-10-13: Android uses this executor too.** On Android 16 the system stopped the
+WorkManager calculation jobs once the app had used its job time quota, so the loop did not run for
+long periods. Android now binds `AndroidCalculationExecutor` (`:workflow` androidMain), which is
+`LazyCalculationExecutor` plus a partial wake lock per run, and the WorkManager executor and its two
+workers are deleted. What reaches iOS and desktop:
+
+- `CoroutineCalculationExecutor` catches a throw in a phase and logs it as a failed phase, instead of
+  letting it reach the scope.
+- The post phase (the loop) runs only after a prepare phase that reported `Success` or `Skipped`.
+- `start` and `startPostOnly` are `suspend` now and register the run before they return, so starts
+  replace each other in call order.
+- `ClientGraphBindings` passes `wakeLock = null`.
 
 Desktop now depends on the same 26 modules `:ios:shell` lists, so the plugin bindings are in its
 graph too, and `DesktopMainPluginsBindings` is a near copy of `IosMainPluginsBindings`. If that pair
@@ -1292,8 +1805,11 @@ Android, and both follow the usual rule - the class moves, only the platform cal
 - `SntpClient` is an interface in commonMain. The implementation is `JvmSntpClient` in a new
   `jvmSharedMain`, so Android and desktop share the actual SNTP exchange - the sockets were always
   plain JVM, only `SystemClock.elapsedRealtime()` was Android, and that is `System.nanoTime()` now.
-  `IosSntpClient` is a **placeholder that needs a real implementation**: this is the reference AAPS
-  validates its own timestamps against, and every treatment carries the device clock.
+  `IosSntpClient` was a placeholder until 2026-11-19, and that mattered more than it looked: objective 1
+  could not start on iOS, so the full app's loop was always refused with "Objective 1 not started". It
+  now sends the request over a POSIX UDP socket (`PosixSntpTransport`), with the shared `SntpPacket`
+  arithmetic. Its KDoc says why it is not Apple's Network framework: three Kotlin/Native problems,
+  one of which stopped the process on any network error.
 - `DurationText` is the "3 d / 5 h / 20 min" text. Android keeps its plural resources;
   `PlainDurationText` in commonMain says it without plural forms, and `IosDurationText` delegates to
   it. If plurals ever land in `TextRef`, this interface should disappear.
@@ -1329,8 +1845,8 @@ build. They had drifted: the desktop copy carried five of sixteen modules, so th
 
 One list now, one task, three consumers. Android generates the `R.string` id variant so AAPT and every
 translation keep working; iOS and desktop generate the English text variant. Adding a module with
-strings is one line in `StringOwnerModules.ALL`.
+strings is one line in `StringOwnerModules.ALL` plus `registerKeyStrings("xxx")` in its build file.
 
-A module listed there but not generating strings fails the build; a module generating strings but
-missing from the list shows its names on screen. The first is the better direction, which is why the
-list is the source of truth rather than a lookup.
+Both directions fail the build now. A module listed there but not generating strings breaks the
+generated registry's imports. A module generating strings but missing from the list fails in
+`registerKeyStrings`, which takes every value from its entry in the list.

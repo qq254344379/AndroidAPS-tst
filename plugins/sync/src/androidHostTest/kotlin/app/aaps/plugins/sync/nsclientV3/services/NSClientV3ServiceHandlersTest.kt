@@ -1,30 +1,32 @@
 package app.aaps.plugins.sync.nsclientV3.services
 
-import app.aaps.core.nssdk.interfaces.RunningConfiguration
-import app.aaps.core.interfaces.notifications.NotificationId
 import app.aaps.core.interfaces.nsclient.StoreDataForDb
-import app.aaps.core.keys.BooleanKey
-import app.aaps.core.keys.LongComposedKey
+import app.aaps.core.nssdk.interfaces.RunningConfiguration
+import app.aaps.core.nssdk.localmodel.configuration.NSRunningConfiguration
+import app.aaps.core.nssdk.remotemodel.LastModified
 import app.aaps.plugins.sync.nsclientV3.NSClientV3Plugin
 import app.aaps.plugins.sync.nsclientV3.NsIncomingDataProcessor
+import app.aaps.plugins.sync.nsclientV3.NsWorkCounter
+import app.aaps.plugins.sync.nsclientV3.SettingsIdentifiers
 import app.aaps.plugins.sync.nsclientV3.clientcontrol.ClientControlPublisher
+import app.aaps.plugins.sync.nsclientV3.clientcontrol.MasterDocVerifier
 import app.aaps.plugins.sync.nsclientV3.clientcontrol.OrphanDetector
 import app.aaps.plugins.sync.nsclientV3.compose.NSClientRepositoryImpl
 import app.aaps.plugins.sync.nsclientV3.data.NSDeviceStatusHandler
-import app.aaps.core.nssdk.remotemodel.LastModified
+import app.aaps.plugins.sync.nsclientV3.ws.NsFrameHandler
 import app.aaps.shared.tests.TestBaseWithProfile
 import com.google.common.truth.Truth.assertThat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.runTest
-import org.json.JSONObject
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.mockito.Mock
 import org.mockito.Mockito.mockingDetails
 import org.mockito.kotlin.any
 import org.mockito.kotlin.eq
+import org.mockito.kotlin.mock
 import org.mockito.kotlin.never
 import org.mockito.kotlin.verify
 import org.mockito.kotlin.whenever
@@ -45,6 +47,7 @@ class NSClientV3ServiceHandlersTest : TestBaseWithProfile() {
     @Mock lateinit var nsClientV3Plugin: NSClientV3Plugin
     @Mock lateinit var runningConfiguration: RunningConfiguration
     @Mock lateinit var orphanDetector: OrphanDetector
+    @Mock lateinit var masterDocVerifier: MasterDocVerifier
 
     private lateinit var sut: NSClientV3Service
     private val wsConnectedState = MutableStateFlow(false)
@@ -55,6 +58,8 @@ class NSClientV3ServiceHandlersTest : TestBaseWithProfile() {
         lastModified = LastModified(LastModified.Collections())
         whenever(nsClientV3Plugin.wsConnectedFlow).thenReturn(wsConnectedState)
         whenever(nsClientV3Plugin.lastLoadedSrvModified).thenReturn(lastModified)
+        // Opens every settings doc as an unsigned one is opened today; MasterDocVerifierTest has the checks.
+        whenever(masterDocVerifier.open(any(), any())).thenReturn(MasterDocVerifier.Opened(NSRunningConfiguration(version = "1.0"), null))
         sut = NSClientV3Service().also {
             it.aapsLogger = aapsLogger
             it.preferences = preferences
@@ -69,6 +74,24 @@ class NSClientV3ServiceHandlersTest : TestBaseWithProfile() {
             it.runningConfiguration = runningConfiguration
             it.orphanDetector = orphanDetector
             it.appScope = CoroutineScope(Dispatchers.Unconfined)
+            // The real shared handler, not a mock. That is the point of this file now: every case
+            // below was written against the service's own routing, and they all still have to pass
+            // against the one implementation that replaced it.
+            it.nsFrameHandler = NsFrameHandler(
+                aapsLogger = aapsLogger,
+                config = config,
+                nsClientV3Plugin = { nsClientV3Plugin },
+                nsIncomingDataProcessor = { nsIncomingDataProcessor },
+                runningConfiguration = { runningConfiguration },
+                orphanDetector = { orphanDetector },
+                clientKeyExchange = { mock() },
+                masterDocVerifier = { masterDocVerifier },
+                storeDataForDb = storeDataForDb,
+                nsClientRepository = NSClientRepositoryImpl(rxBus, aapsLogger),
+                nsDeviceStatusHandler = nsDeviceStatusHandler,
+                appScope = CoroutineScope(Dispatchers.Unconfined),
+                nsWorkCounter = NsWorkCounter()
+            )
         }
     }
 
@@ -85,8 +108,8 @@ class NSClientV3ServiceHandlersTest : TestBaseWithProfile() {
     fun `entries document is processed as glucose and queued for storage`() = runTest {
         sut.onDataCreateUpdate(envelope("entries", sgvDoc()))
 
-        verify(nsIncomingDataProcessor).processSgvs(any(), eq(false))
-        verify(storeDataForDb).requestStoreGlucoseValues()
+        verify(nsIncomingDataProcessor).processSgvs(any(), eq(false), eq(false))
+        verify(storeDataForDb).storeGlucoseValuesToDb()
     }
 
     @Test
@@ -95,7 +118,7 @@ class NSClientV3ServiceHandlersTest : TestBaseWithProfile() {
 
         sut.onDataCreateUpdate(envelope("treatments", doc))
 
-        verify(storeDataForDb).requestStoreTreatments(fullSync = false)
+        verify(storeDataForDb).storeTreatmentsToDb(fullSync = false)
     }
 
     @Test
@@ -105,6 +128,38 @@ class NSClientV3ServiceHandlersTest : TestBaseWithProfile() {
         sut.onDataCreateUpdate(envelope("devicestatus", doc))
 
         verify(nsDeviceStatusHandler).handleNewData(any(), eq(true))
+    }
+
+    /**
+     * Seen on 4.0.0-dev-e: an uploader that writes `"uploader":"GG-Host"`, a name where an object is
+     * expected. Every such document crashed the app. It is now read, with no uploader battery.
+     */
+    @Test
+    fun `devicestatus with the uploader written as a string is still handled`() = runTest {
+        val doc = """{"identifier":"d1","srvModified":1000,"uploaderBattery":100,"uploader":"GG-Host"}"""
+
+        sut.onDataCreateUpdate(envelope("devicestatus", doc))
+
+        verify(nsDeviceStatusHandler).handleNewData(any(), eq(true))
+    }
+
+    /**
+     * Any uploader can write to Nightscout, so a document AAPS cannot decode is dropped. It used to
+     * throw out of the socket.io listener and crash the app.
+     */
+    @Test
+    fun `a devicestatus that cannot be decoded is dropped, not thrown`() = runTest {
+        sut.onDataCreateUpdate(envelope("devicestatus", """{"identifier":"d1","srvModified":1000,"pump":"broken"}"""))
+
+        verify(nsDeviceStatusHandler, never()).handleNewData(any(), any())
+    }
+
+    /** The same for every collection that is decoded into a model, not only device status. */
+    @Test
+    fun `a treatment that cannot be decoded is dropped, not thrown`() = runTest {
+        sut.onDataCreateUpdate(envelope("treatments", """{"identifier":"t1","srvModified":1000,"date":{"x":1},"eventType":"Note"}"""))
+
+        verify(storeDataForDb, never()).storeTreatmentsToDb(any())
     }
 
     /**
@@ -177,6 +232,58 @@ class NSClientV3ServiceHandlersTest : TestBaseWithProfile() {
         verify(nsClientV3Plugin, never()).handleClientControlSettingsEvent(any(), any())
     }
 
+    // The four below have twins in SocketNsConnectionSettingsRoutingTest and
+    // SocketNsConnectionHandlersTest. They were missing here, which is how the two routings were
+    // able to drift: a case covered on one side only proves nothing about the other.
+
+    /** The live bolus-progress mirror shares the ACK's ordering rule for the same reason. */
+    @Test
+    fun `client routes a progress document to the progress handler`() = runTest {
+        whenever(config.AAPSCLIENT).thenReturn(true)
+        val identifier = ClientControlPublisher.IDENTIFIER_PROGRESS_PREFIX + "p1"
+        val doc = """{"identifier":"$identifier","srvModified":1000}"""
+
+        sut.onDataCreateUpdate(envelope("settings", doc))
+
+        verify(nsClientV3Plugin).handleClientControlProgressEvent(any())
+        verify(nsClientV3Plugin, never()).handleClientControlSettingsEvent(any(), any())
+    }
+
+    /** A cold config doc is applied and feeds the master-liveness clock. */
+    @Test
+    fun `client applies a cold config document`() = runTest {
+        whenever(config.AAPSCLIENT).thenReturn(true)
+        val doc = """{"identifier":"${SettingsIdentifiers.COLD}","srvModified":1000,"runningConfig":{"version":"1.0"}}"""
+
+        sut.onDataCreateUpdate(envelope("settings", doc))
+
+        verify(runningConfiguration).applyCold(any())
+        verify(nsClientV3Plugin).bumpMasterSignal(1000L)
+        verify(orphanDetector).onSettingsDoc(any(), eq(1000L))
+    }
+
+    /** The hot doc goes to applyHot, never applyCold - applyCold would clear a running scene. */
+    @Test
+    fun `client applies a hot state document without touching the cold path`() = runTest {
+        whenever(config.AAPSCLIENT).thenReturn(true)
+        val doc = """{"identifier":"${SettingsIdentifiers.STATE}","srvModified":2000,"runningConfig":{"version":"1.0"}}"""
+
+        sut.onDataCreateUpdate(envelope("settings", doc))
+
+        verify(runningConfiguration).applyHot(any())
+        verify(runningConfiguration, never()).applyCold(any())
+        verify(nsClientV3Plugin).bumpMasterSignal(2000L)
+    }
+
+    @Test
+    fun `profile document is processed without full sync`() = runTest {
+        val doc = """{"identifier":"p1","srvModified":1000,"defaultProfile":"x","store":{}}"""
+
+        sut.onDataCreateUpdate(envelope("profile", doc))
+
+        verify(nsIncomingDataProcessor).processProfile(any(), eq(false))
+    }
+
     // ------------------------------------------------------------------------- delete
 
     @Test
@@ -184,15 +291,18 @@ class NSClientV3ServiceHandlersTest : TestBaseWithProfile() {
         sut.onDataDelete("""{"colName":"treatments","identifier":"t1"}""")
 
         verify(storeDataForDb).addToDeleteTreatment("t1")
-        verify(storeDataForDb).requestUpdateDeletedTreatments()
+        verify(storeDataForDb).updateDeletedTreatmentsInDb()
     }
 
     @Test
     fun `deleted entry is queued for removal`() = runTest {
+        // Only a phone that takes BG from Nightscout takes BG deletes from there (see NsFrameHandlerTest).
+        whenever(nsIncomingDataProcessor.acceptsGlucose(false)).thenReturn(true)
+
         sut.onDataDelete("""{"colName":"entries","identifier":"e1"}""")
 
         verify(storeDataForDb).addToDeleteGlucoseValue("e1")
-        verify(storeDataForDb).requestUpdateDeletedGlucoseValues()
+        verify(storeDataForDb).updateDeletedGlucoseValuesInDb()
     }
 
     /** A document with no collection name matches no branch. It must not delete anything. */
@@ -203,52 +313,5 @@ class NSClientV3ServiceHandlersTest : TestBaseWithProfile() {
         assertThat(mockingDetails(storeDataForDb).invocations).isEmpty()
     }
 
-    // ------------------------------------------------------------------------- alarms
 
-    @Test
-    fun `alarm is ignored when alarm notifications are switched off`() = runTest {
-        whenever(preferences.get(BooleanKey.NsClientNotificationsFromAlarms)).thenReturn(false)
-
-        sut.onAlarm("""{"level":1,"title":"Warning HIGH","message":"m"}""")
-
-        assertThat(mockingDetails(notificationManager).invocations).isEmpty()
-    }
-
-    @Test
-    fun `alarm is shown when notifications are on and it is not snoozed`() = runTest {
-        whenever(preferences.get(BooleanKey.NsClientNotificationsFromAlarms)).thenReturn(true)
-        whenever(preferences.get(eq(LongComposedKey.NotificationSnoozedTo), any())).thenReturn(0L)
-
-        sut.onAlarm("""{"level":1,"title":"Warning HIGH","message":"m"}""")
-
-        assertThat(mockingDetails(notificationManager).invocations).isNotEmpty()
-    }
-
-    @Test
-    fun `alarm is suppressed while its snooze is still running`() = runTest {
-        whenever(preferences.get(BooleanKey.NsClientNotificationsFromAlarms)).thenReturn(true)
-        whenever(preferences.get(eq(LongComposedKey.NotificationSnoozedTo), any()))
-            .thenReturn(System.currentTimeMillis() + 60_000L)
-
-        sut.onAlarm("""{"level":1,"title":"Warning HIGH","message":"m"}""")
-
-        assertThat(mockingDetails(notificationManager).invocations).isEmpty()
-    }
-
-    @Test
-    fun `announcement is ignored when announcement notifications are switched off`() = runTest {
-        whenever(preferences.get(BooleanKey.NsClientNotificationsFromAnnouncements)).thenReturn(false)
-
-        sut.onAnnouncement("""{"level":0,"title":"Announcement","message":"m"}""")
-
-        assertThat(mockingDetails(notificationManager).invocations).isEmpty()
-    }
-
-    @Test
-    fun `clear alarm dismisses both the alarm and the urgent alarm`() = runTest {
-        sut.onClearAlarm("""{"clear":true,"title":"All Clear","message":"m"}""")
-
-        verify(notificationManager).dismiss(NotificationId.NS_ALARM)
-        verify(notificationManager).dismiss(NotificationId.NS_URGENT_ALARM)
-    }
 }

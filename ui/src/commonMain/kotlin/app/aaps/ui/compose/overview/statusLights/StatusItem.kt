@@ -11,6 +11,7 @@ import app.aaps.core.ui.compose.StatusLevel
  */
 data class StatusItem(
     val label: String,
+    /** "3d4h", or "4h" while there is no full day yet. Always short, so every screen size reads the same. */
     val age: String,
     val ageStatus: StatusLevel = StatusLevel.UNSPECIFIED,
     val agePercent: Float = -1f, // 0-1 progress toward critical threshold
@@ -19,6 +20,8 @@ data class StatusItem(
     val levelPercent: Float = -1f, // -1 means no level, 0-1 for progress (inverted: 100% = empty/critical)
     val icon: ImageVector,
     val compactAge: Boolean = true,     // Show age in collapsed view
+    /** Shown in the collapsed view in the place of [age], for a row whose age is words ("Ready in 10 h"). Null: [age]. */
+    val compactText: String? = null,
     val compactLevel: Boolean = true,   // Show level in collapsed view
     val expandedLevel: Boolean = true   // Show level in expanded view
 )

@@ -33,6 +33,7 @@ fun UserEntry.Sources.fromDb(): Sources =
         UserEntry.Sources.BG                  -> Sources.BG
         UserEntry.Sources.Aidex               -> Sources.Aidex
         UserEntry.Sources.Dexcom              -> Sources.Dexcom
+        UserEntry.Sources.DexcomG7            -> Sources.DexcomG7
         UserEntry.Sources.Eversense           -> Sources.Eversense
         UserEntry.Sources.Glimp               -> Sources.Glimp
         UserEntry.Sources.MM640g              -> Sources.MM640g
@@ -62,6 +63,7 @@ fun UserEntry.Sources.fromDb(): Sources =
         UserEntry.Sources.DanaRv2             -> Sources.DanaRv2
         UserEntry.Sources.DanaRS              -> Sources.DanaRS
         UserEntry.Sources.DanaI               -> Sources.DanaI
+        UserEntry.Sources.DanaI2              -> Sources.DanaI2
         UserEntry.Sources.DiaconnG8           -> Sources.DiaconnG8
         UserEntry.Sources.Insight             -> Sources.Insight
         UserEntry.Sources.Combo               -> Sources.Combo
@@ -69,6 +71,7 @@ fun UserEntry.Sources.fromDb(): Sources =
         UserEntry.Sources.Omnipod             -> Sources.Omnipod
         UserEntry.Sources.OmnipodEros         -> Sources.OmnipodEros
         UserEntry.Sources.OmnipodDash         -> Sources.OmnipodDash
+        UserEntry.Sources.Omnipod5            -> Sources.Omnipod5
         UserEntry.Sources.EOPatch2            -> Sources.EOPatch2
         UserEntry.Sources.Equil               -> Sources.Equil
         UserEntry.Sources.Medtrum             -> Sources.Medtrum
@@ -87,6 +90,7 @@ fun UserEntry.Sources.fromDb(): Sources =
         UserEntry.Sources.Garmin              -> Sources.Garmin
         UserEntry.Sources.Scene               -> Sources.Scene
         UserEntry.Sources.Database            -> Sources.Database
+        UserEntry.Sources.Carelevo            -> Sources.Carelevo
         UserEntry.Sources.Unknown             -> Sources.Unknown
     }
 
@@ -120,6 +124,7 @@ fun Sources.toDb(): UserEntry.Sources =
         Sources.BG                  -> UserEntry.Sources.BG
         Sources.Aidex               -> UserEntry.Sources.Aidex
         Sources.Dexcom              -> UserEntry.Sources.Dexcom
+        Sources.DexcomG7            -> UserEntry.Sources.DexcomG7
         Sources.Eversense           -> UserEntry.Sources.Eversense
         Sources.Glimp               -> UserEntry.Sources.Glimp
         Sources.MM640g              -> UserEntry.Sources.MM640g
@@ -148,6 +153,7 @@ fun Sources.toDb(): UserEntry.Sources =
         Sources.DanaRv2             -> UserEntry.Sources.DanaRv2
         Sources.DanaRS              -> UserEntry.Sources.DanaRS
         Sources.DanaI               -> UserEntry.Sources.DanaI
+        Sources.DanaI2              -> UserEntry.Sources.DanaI2
         Sources.DiaconnG8           -> UserEntry.Sources.DiaconnG8
         Sources.Insight             -> UserEntry.Sources.Insight
         Sources.Combo               -> UserEntry.Sources.Combo
@@ -155,6 +161,7 @@ fun Sources.toDb(): UserEntry.Sources =
         Sources.Omnipod             -> UserEntry.Sources.Omnipod
         Sources.OmnipodEros         -> UserEntry.Sources.OmnipodEros
         Sources.OmnipodDash         -> UserEntry.Sources.OmnipodDash
+        Sources.Omnipod5            -> UserEntry.Sources.Omnipod5
         Sources.EOPatch2            -> UserEntry.Sources.EOPatch2
         Sources.Equil               -> UserEntry.Sources.Equil
         Sources.Medtrum             -> UserEntry.Sources.Medtrum
@@ -174,6 +181,7 @@ fun Sources.toDb(): UserEntry.Sources =
         Sources.Scene               -> UserEntry.Sources.Scene
         Sources.Database            -> UserEntry.Sources.Database
         Sources.Insulin             -> UserEntry.Sources.Insulin
+        Sources.Carelevo            -> UserEntry.Sources.Carelevo
         Sources.Unknown             -> UserEntry.Sources.Unknown
     }
 

@@ -21,7 +21,6 @@ import app.aaps.core.ui.compose.icons.IcAs
 import app.aaps.core.ui.compose.icons.IcAutomation
 import app.aaps.core.ui.compose.icons.IcBgCheck
 import app.aaps.core.ui.compose.icons.IcBolus
-import app.aaps.core.ui.compose.icons.IcByoda
 import app.aaps.core.ui.compose.icons.IcCalculator
 import app.aaps.core.ui.compose.icons.IcCalibration
 import app.aaps.core.ui.compose.icons.IcCannulaChange
@@ -29,6 +28,7 @@ import app.aaps.core.ui.compose.icons.IcCarbs
 import app.aaps.core.ui.compose.icons.IcCgmInsert
 import app.aaps.core.ui.compose.icons.IcClinicalNotes
 import app.aaps.core.ui.compose.icons.IcExtendedBolus
+import app.aaps.core.ui.compose.icons.IcGenericCgm
 import app.aaps.core.ui.compose.icons.IcHistory
 import app.aaps.core.ui.compose.icons.IcLoopClosed
 import app.aaps.core.ui.compose.icons.IcNote
@@ -39,6 +39,7 @@ import app.aaps.core.ui.compose.icons.IcPluginInsulin
 import app.aaps.core.ui.compose.icons.IcPluginMaintenance
 import app.aaps.core.ui.compose.icons.IcProfile
 import app.aaps.core.ui.compose.icons.IcPumpBattery
+import app.aaps.core.ui.compose.icons.IcPatchPump
 import app.aaps.core.ui.compose.icons.IcPumpCartridge
 import app.aaps.core.ui.compose.icons.IcQuestion
 import app.aaps.core.ui.compose.icons.IcQuickwizard
@@ -49,7 +50,6 @@ import app.aaps.core.ui.compose.icons.IcStats
 import app.aaps.core.ui.compose.icons.IcTbrHigh
 import app.aaps.core.ui.compose.icons.IcTtHigh
 import app.aaps.core.ui.compose.icons.IcUserOptions
-import app.aaps.core.ui.compose.icons.IcXDrip
 import app.aaps.core.ui.compose.icons.Pump
 
 /**
@@ -58,72 +58,75 @@ import app.aaps.core.ui.compose.icons.Pump
  */
 
 @Composable
-fun ElementType.color(): Color = when (this) {
+fun ElementType.color(): Color = color(AapsTheme.elementColors)
+
+/** The colour of this element in the colour set [c]: for code that cannot read the theme, such as the widgets. */
+fun ElementType.color(c: ElementColors): Color = when (this) {
     ElementType.INSULIN,
     ElementType.TREATMENT,
-    ElementType.FILL                    -> AapsTheme.elementColors.insulin
+    ElementType.FILL                    -> c.insulin
 
-    ElementType.CARBS                   -> AapsTheme.elementColors.carbs
-    ElementType.BOLUS_WIZARD            -> AapsTheme.elementColors.bolusWizard
+    ElementType.CARBS                   -> c.carbs
+    ElementType.BOLUS_WIZARD            -> c.bolusWizard
     ElementType.QUICK_WIZARD,
-    ElementType.QUICK_WIZARD_MANAGEMENT -> AapsTheme.elementColors.quickWizard
+    ElementType.QUICK_WIZARD_MANAGEMENT -> c.quickWizard
 
-    ElementType.FOOD_MANAGEMENT         -> AapsTheme.elementColors.carbs
+    ElementType.FOOD_MANAGEMENT         -> c.carbs
 
-    ElementType.CGM_XDRIP               -> AapsTheme.elementColors.cgmXdrip
-    ElementType.CGM_DEX                 -> AapsTheme.elementColors.cgmDex
-    ElementType.CALIBRATION             -> AapsTheme.elementColors.calibration
-    ElementType.INSULIN_MANAGEMENT      -> AapsTheme.elementColors.insulin
+    ElementType.CGM                     -> c.cgmDex
+    ElementType.CALIBRATION             -> c.calibration
+    ElementType.INSULIN_MANAGEMENT      -> c.insulin
 
-    ElementType.PROFILE_MANAGEMENT      -> AapsTheme.elementColors.profileSwitch
+    ElementType.PROFILE_MANAGEMENT      -> c.profileSwitch
 
-    ElementType.TEMP_TARGET_MANAGEMENT  -> AapsTheme.elementColors.tempTarget
+    ElementType.TEMP_TARGET_MANAGEMENT  -> c.tempTarget
 
-    ElementType.BG_CHECK                -> AapsTheme.elementColors.bgCheck
-    ElementType.NOTE                    -> AapsTheme.elementColors.note
-    ElementType.EXERCISE                -> AapsTheme.elementColors.exercise
-    ElementType.QUESTION                -> AapsTheme.elementColors.question
-    ElementType.ANNOUNCEMENT            -> AapsTheme.elementColors.announcement
+    ElementType.BG_CHECK                -> c.bgCheck
+    ElementType.NOTE                    -> c.note
+    ElementType.EXERCISE                -> c.exercise
+    ElementType.QUESTION                -> c.question
+    ElementType.ANNOUNCEMENT            -> c.announcement
 
     ElementType.SENSOR_INSERT,
     ElementType.BATTERY_CHANGE,
-    ElementType.CANNULA_CHANGE          -> AapsTheme.elementColors.deviceMaintenance
+    ElementType.CANNULA_CHANGE,
+    ElementType.PATCH_CHANGE            -> c.deviceMaintenance
 
-    ElementType.SITE_ROTATION           -> AapsTheme.elementColors.siteRotation
-    ElementType.TEMP_BASAL              -> AapsTheme.elementColors.tempBasal
-    ElementType.EXTENDED_BOLUS          -> AapsTheme.elementColors.extendedBolus
+    ElementType.SITE_ROTATION           -> c.siteRotation
+    ElementType.TEMP_BASAL              -> c.tempBasal
+    ElementType.EXTENDED_BOLUS          -> c.extendedBolus
     ElementType.AUTOMATION,
-    ElementType.AUTOMATION_MANAGEMENT   -> AapsTheme.elementColors.automation
+    ElementType.AUTOMATION_MANAGEMENT   -> c.automation
 
-    ElementType.PUMP                    -> AapsTheme.elementColors.pump
+    ElementType.PUMP                    -> c.pump
     ElementType.SETTINGS,
-    ElementType.QUICK_LAUNCH_CONFIG     -> AapsTheme.elementColors.settings
+    ElementType.QUICK_LAUNCH_CONFIG     -> c.settings
 
-    ElementType.TREATMENTS              -> AapsTheme.elementColors.treatments
+    ElementType.TREATMENTS              -> c.treatments
     ElementType.STATISTICS,
-    ElementType.TDD_CYCLE_PATTERN       -> AapsTheme.elementColors.statistics
+    ElementType.TDD_CYCLE_PATTERN       -> c.statistics
 
-    ElementType.PROFILE_HELPER          -> AapsTheme.elementColors.profileSwitch
+    ElementType.PROFILE_HELPER          -> c.profileSwitch
     ElementType.HISTORY_BROWSER,
     ElementType.SETUP_WIZARD,
     ElementType.MAINTENANCE,
-    ElementType.CONFIGURATION           -> AapsTheme.elementColors.navigation
+    ElementType.CONFIGURATION           -> c.navigation
 
-    ElementType.ABOUT                   -> AapsTheme.elementColors.aaps
+    ElementType.ABOUT                   -> c.aaps
 
-    ElementType.COB                     -> AapsTheme.elementColors.cob
-    ElementType.SENSITIVITY             -> AapsTheme.elementColors.sensitivity
+    ElementType.COB                     -> c.cob
+    ElementType.SENSITIVITY             -> c.sensitivity
     ElementType.SCENE,
-    ElementType.SCENE_MANAGEMENT        -> AapsTheme.elementColors.scene
+    ElementType.SCENE_MANAGEMENT        -> c.scene
 
     ElementType.AUTHORIZED_CLIENTS,
-    ElementType.PAIR_WITH_MASTER        -> AapsTheme.elementColors.navigation
+    ElementType.PAIR_WITH_MASTER        -> c.navigation
 
-    ElementType.RUNNING_MODE            -> AapsTheme.elementColors.runningMode
-    ElementType.USER_ENTRY              -> AapsTheme.elementColors.userEntry
-    ElementType.LOOP                    -> AapsTheme.elementColors.loop
-    ElementType.AAPS                    -> AapsTheme.elementColors.aaps
-    ElementType.EXIT                    -> AapsTheme.elementColors.navigation
+    ElementType.RUNNING_MODE            -> c.runningMode
+    ElementType.USER_ENTRY              -> c.userEntry
+    ElementType.LOOP                    -> c.loop
+    ElementType.AAPS                    -> c.aaps
+    ElementType.EXIT                    -> c.navigation
 }
 
 fun ElementType.icon(): ImageVector = when (this) {
@@ -136,8 +139,7 @@ fun ElementType.icon(): ImageVector = when (this) {
     ElementType.FOOD_MANAGEMENT         -> IcPluginFood
 
     ElementType.TREATMENT               -> Icons.Default.Add
-    ElementType.CGM_XDRIP               -> IcXDrip
-    ElementType.CGM_DEX                 -> IcByoda
+    ElementType.CGM                     -> IcGenericCgm
     ElementType.CALIBRATION             -> IcCalibration
     ElementType.INSULIN_MANAGEMENT      -> IcPluginInsulin
 
@@ -154,6 +156,7 @@ fun ElementType.icon(): ImageVector = when (this) {
     ElementType.BATTERY_CHANGE          -> IcPumpBattery
     ElementType.CANNULA_CHANGE          -> IcCannulaChange
     ElementType.FILL                    -> IcPumpCartridge
+    ElementType.PATCH_CHANGE            -> IcPatchPump
     ElementType.SITE_ROTATION           -> IcSiteRotation
     ElementType.TEMP_BASAL              -> IcTbrHigh
     ElementType.EXTENDED_BOLUS          -> IcExtendedBolus
@@ -207,8 +210,7 @@ fun ElementType.label(): TextRef? = when (this) {
     ElementType.QUICK_WIZARD_MANAGEMENT -> CoreUiStrings.quickwizard_managemnt
     ElementType.FOOD_MANAGEMENT         -> CoreUiStrings.food_management
     ElementType.TREATMENT               -> CoreUiStrings.overview_treatment_label
-    ElementType.CGM_XDRIP               -> CoreUiStrings.cgm
-    ElementType.CGM_DEX                 -> CoreUiStrings.cgm
+    ElementType.CGM                     -> CoreUiStrings.cgm
     ElementType.CALIBRATION             -> CoreUiStrings.calibration
     ElementType.INSULIN_MANAGEMENT      -> CoreUiStrings.insulin_management
     ElementType.PROFILE_MANAGEMENT      -> CoreUiStrings.profile_management
@@ -222,6 +224,7 @@ fun ElementType.label(): TextRef? = when (this) {
     ElementType.BATTERY_CHANGE          -> CoreUiStrings.pump_battery_change
     ElementType.CANNULA_CHANGE          -> CoreUiStrings.careportal_pump_site_change
     ElementType.FILL                    -> CoreUiStrings.prime_fill
+    ElementType.PATCH_CHANGE            -> CoreUiStrings.patch_change
     ElementType.SITE_ROTATION           -> CoreUiStrings.site_rotation
     ElementType.TEMP_BASAL              -> CoreUiStrings.temp_basal
     ElementType.EXTENDED_BOLUS          -> CoreUiStrings.extended_bolus
@@ -268,8 +271,7 @@ fun ElementType.description(): TextRef? = when (this) {
     ElementType.SITE_ROTATION           -> CoreUiStrings.manage_site_rotation_desc
     ElementType.NOTE                    -> CoreUiStrings.treatment_note_desc
     ElementType.QUESTION                -> CoreUiStrings.treatment_question_desc
-    ElementType.CGM_XDRIP,
-    ElementType.CGM_DEX                 -> CoreUiStrings.treatment_cgm_desc
+    ElementType.CGM                     -> CoreUiStrings.treatment_cgm_desc
 
     ElementType.CALIBRATION             -> CoreUiStrings.treatment_calibration_desc
     ElementType.BG_CHECK                -> CoreUiStrings.treatment_bg_check_desc
@@ -279,6 +281,7 @@ fun ElementType.description(): TextRef? = when (this) {
     ElementType.BATTERY_CHANGE          -> CoreUiStrings.treatment_battery_change_desc
     ElementType.CANNULA_CHANGE          -> CoreUiStrings.treatment_cannula_change_desc
     ElementType.FILL                    -> CoreUiStrings.treatment_fill_desc
+    ElementType.PATCH_CHANGE            -> CoreUiStrings.treatment_patch_change_desc
     ElementType.TREATMENTS              -> CoreUiStrings.treatments_desc
     ElementType.STATISTICS              -> CoreUiStrings.statistics_desc
     ElementType.TDD_CYCLE_PATTERN       -> CoreUiStrings.tdd_cycle_pattern_desc
@@ -294,8 +297,8 @@ fun ElementType.description(): TextRef? = when (this) {
     ElementType.AUTOMATION_MANAGEMENT   -> CoreUiStrings.automation_management_desc
     ElementType.AUTHORIZED_CLIENTS      -> CoreUiStrings.authorized_clients_manage_desc
     ElementType.PAIR_WITH_MASTER        -> CoreUiStrings.pair_with_master_manage_desc
+    ElementType.RUNNING_MODE            -> CoreUiStrings.running_mode_desc
     ElementType.QUICK_WIZARD,
-    ElementType.RUNNING_MODE,
     ElementType.AUTOMATION,
     ElementType.PUMP,
     ElementType.SETTINGS,

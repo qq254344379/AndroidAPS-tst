@@ -47,7 +47,15 @@ data class ExportPreparation(
 interface ImportExportPrefs {
 
     fun exportCustomWatchface(customWatchface: CwfData, withDate: Boolean = true)
-    fun exportSharedPreferencesNonInteractive(password: String): Boolean
+
+    /**
+     * The settings export that runs with no user present, from an automation rule.
+     *
+     * It writes to the same places as the manual export and waits for each of them, the cloud upload
+     * too. Each place has its own result, and `null` means the user did not choose it. When both are
+     * `null`, nothing was exported: for example, the cloud was chosen but is not signed in.
+     */
+    suspend fun exportSharedPreferencesNonInteractive(password: String): ExportResult
     fun exportUserEntriesCsv()
     suspend fun executeCsvExport(): ExportResult
 
@@ -101,11 +109,56 @@ interface ImportExportPrefs {
     /** Attempt to decrypt a preference file with the given password. */
     fun decryptImportFile(file: PrefsFile, password: String): ImportDecryptResult
 
-    /** Write the decrypted prefs to SharedPreferences and call plugin hooks. */
-    fun executeImport(prefs: Prefs)
+    /**
+     * Applies the decrypted prefs to the live store and calls the plugin hooks.
+     *
+     * The store is NOT cleared. Each name is resolved to the key that owns it, the value is read as
+     * that key's type, and only what would actually change is written - in one batch, then published
+     * once. A name this build does not know is left alone rather than dropped.
+     *
+     * @param keepPumpSettings the user's choice on the import screen. When true, keys owned by a pump
+     *        driver and the pump's own `ConfigBuilder_Enabled_*` entry are skipped, so the pump this
+     *        phone is paired with keeps working. When false the file replaces them, which is what a
+     *        restore onto a new phone with the same pump wants.
+     * @return what changed, for the log and for what the user is told afterwards
+     */
+    suspend fun executeImport(prefs: Prefs, keepPumpSettings: Boolean): ImportOutcome
 
-    /** Send events needed before app restart after import. */
-    fun prepareImportRestart()
+    /** What [executeImport] did, or what [previewImport] says it would do. */
+    data class ImportOutcome(
+        val changed: Int = 0,
+        val unchanged: Int = 0,
+        val pumpSkipped: Int = 0,
+        val pumpWouldChange: Int = 0,
+        val syncedSkipped: Int = 0,
+        val notExportable: Int = 0,
+        val unresolved: List<String> = emptyList(),
+        val unreadable: List<String> = emptyList(),
+        /**
+         * Labels of the insulins rebuilt from a v3 (3.x) backup and added to the insulin list. Empty for
+         * a v4 file, which carries the list itself. The user has to be told: the new insulin is not the
+         * running one until a profile switch selects it.
+         */
+        val importedInsulins: List<String> = emptyList()
+    )
+
+    /**
+     * What [executeImport] would do, without doing it.
+     *
+     * The import screen uses this to say how much actually changes, and how many pump settings the
+     * checkbox is protecting - counted with the same filter that will run, so the number cannot
+     * disagree with the outcome.
+     */
+    fun previewImport(prefs: Prefs, keepPumpSettings: Boolean): ImportOutcome
+
+    /**
+     * Tidy up after [executeImport], before the imported settings are applied.
+     *
+     * Was `prepareImportRestart`, from when an import ended by killing the process. It does not
+     * prepare a restart and there is no longer one to prepare - the work itself (dropping pump log
+     * state that belongs to the old settings, marking the setup wizard done) is still needed.
+     */
+    fun prepareImportedSettings()
 }
 
 /** Result of attempting to decrypt a preference file for import. */

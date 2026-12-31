@@ -1,16 +1,15 @@
 package app.aaps.plugins.automation.actions
 
-import app.aaps.plugins.automation.AutomationStrings
-import app.aaps.core.keys.interfaces.TextRef
-import app.aaps.core.ui.CoreUiStrings
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.FileDownload
 import app.aaps.core.data.model.TE
 import app.aaps.core.data.ue.Sources
+import app.aaps.core.interfaces.InterfacesStrings
 import app.aaps.core.interfaces.configuration.Config
 import app.aaps.core.interfaces.db.PersistenceLayer
 import app.aaps.core.interfaces.logging.AAPSLogger
 import app.aaps.core.interfaces.logging.LTag
+import app.aaps.core.interfaces.maintenance.ExportResult
 import app.aaps.core.interfaces.maintenance.ImportExportPrefs
 import app.aaps.core.interfaces.navigation.ElementType
 import app.aaps.core.interfaces.notifications.NotificationId
@@ -24,9 +23,12 @@ import app.aaps.core.interfaces.rx.events.EventRefreshOverview
 import app.aaps.core.interfaces.utils.DateUtil
 import app.aaps.core.keys.BooleanKey
 import app.aaps.core.keys.interfaces.Preferences
+import app.aaps.core.keys.interfaces.TextRef
 import app.aaps.core.objects.extensions.asAnnouncement
 import app.aaps.core.objects.extensions.asSettingsExport
+import app.aaps.core.ui.CoreUiStrings
 import app.aaps.core.utils.lenientString
+import app.aaps.plugins.automation.AutomationStrings
 import app.aaps.plugins.automation.elements.InputString
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -63,6 +65,7 @@ class ActionSettingsExport(
         var exportResultComment: TextRef        // Comment text set in code
         var exportResultLevel: NotificationLevel // Level for user notification when done
         var announceAlert = false      // Also post an announcement (NS)
+        var exported = false           // A backup reached every place the user chose
 
         if (exportPasswordDataStore.exportPasswordStoreEnabled()) {
 
@@ -86,13 +89,16 @@ class ActionSettingsExport(
                     exportResultLevel = NotificationLevel.INFO // INFO -> e.g. color GREEN
                 }
                 // Execute settings export, then notify user
-                if (!importExportPrefs.exportSharedPreferencesNonInteractive(password)) {
+                val failure = failureMessage(importExportPrefs.exportSharedPreferencesNonInteractive(password))
+                if (failure != null) {
                     // :-( Export failed (see logfile!?)
                     aapsLogger.error(LTag.AUTOMATION, "ERROR: exportSharedPreferencesNonInteractive() failed to export settings")
                     exportResultComment = CoreUiStrings.export_failed
-                    exportResultMessage = rh.gs(CoreUiStrings.export_result_message_failed)
+                    exportResultMessage = failure
                     exportResultLevel = NotificationLevel.IMPORTANT // URGENT -> e.g. color RED
                     announceAlert = true
+                } else {
+                    exported = true
                 }
             } else {
                 // No password or was expired and needs re-entering by user
@@ -115,7 +121,7 @@ class ActionSettingsExport(
         notificationManager.post(NotificationId.SETTINGS_EXPORT_RESULT, exportResultMessage, exportResultLevel)
 
         // Insert therapy event EXPORT_SETTINGS for automation trigger to uniquely detect.
-        val error = "${text.value}: $exportResultMessage"
+        val error = rh.gs(InterfacesStrings.confirmation_line, text.value, exportResultMessage)
         aapsLogger.debug(LTag.AUTOMATION, "Insert therapy EXPORT_SETTINGS event, error=:${error}, doAlsoAnnouncement=$announceAlert")
         persistenceLayer.insertPumpTherapyEventIfNewByTimestamp(
             therapyEvent = TE.asSettingsExport(error = error),
@@ -128,7 +134,7 @@ class ActionSettingsExport(
 
         if (announceAlert && preferences.get(BooleanKey.NsClientCreateAnnouncementsFromErrors) && config.APS) {
             // Do additional event type announcement for aapsClient alerting
-            val alert = "${rh.gs(CoreUiStrings.export_alert)}(${text.value}): $exportResultMessage"
+            val alert = rh.gs(InterfacesStrings.confirmation_line, rh.gs(InterfacesStrings.value_with_detail, rh.gs(CoreUiStrings.export_alert), text.value), exportResultMessage)
             aapsLogger.debug(LTag.AUTOMATION, "Insert therapy ALERT/ANNOUNCEMENT event, error=:${alert}")
             persistenceLayer.insertPumpTherapyEventIfNewByTimestamp(
                 therapyEvent = TE.asAnnouncement(error = alert),
@@ -141,7 +147,23 @@ class ActionSettingsExport(
         }
 
         rxBus.send(EventRefreshOverview("ActionSettingsExport"))
-        return pumpEnactResultProvider().success(true).comment(exportResultComment)
+        // Not success(true) always, as it was: the automation log showed a failed, expired or disabled
+        // export with the success mark (#5796).
+        return pumpEnactResultProvider().success(exported).comment(exportResultComment)
+    }
+
+    /**
+     * The message for an export that did not reach every place the user chose, or null when it did.
+     *
+     * It names the part that failed. "Settings export FAILED!" after the local file was written would
+     * send the user to look for a backup that they already have. When the user chose no place that
+     * could run, both results are null: nothing was exported, and that is a failure too.
+     */
+    private fun failureMessage(result: ExportResult): String? = when {
+        result.localSuccess == true && result.cloudSuccess == false  -> rh.gs(CoreUiStrings.export_result_message_cloud_failed)
+        result.localSuccess == false && result.cloudSuccess == true  -> rh.gs(CoreUiStrings.export_result_message_local_failed)
+        result.localSuccess != true && result.cloudSuccess != true   -> rh.gs(CoreUiStrings.export_result_message_failed)
+        else                                                         -> null
     }
 
     override fun toJSON(): String {

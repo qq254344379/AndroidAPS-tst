@@ -1,8 +1,9 @@
 package app.aaps.plugins.sync.wear.wearintegration
-import org.mockito.kotlin.doAnswer
+import app.aaps.core.data.model.CarbsType
 import app.aaps.core.data.model.GlucoseUnit
 import app.aaps.core.data.model.RM
 import app.aaps.core.data.model.TT
+import app.aaps.core.data.model.TTPreset
 import app.aaps.core.data.pump.defs.PumpDescription
 import app.aaps.core.data.ue.Sources
 import app.aaps.core.data.ui.ConfirmationLine
@@ -12,7 +13,7 @@ import app.aaps.core.interfaces.aps.Loop
 import app.aaps.core.interfaces.automation.Automation
 import app.aaps.core.interfaces.bolus.BatchAction
 import app.aaps.core.interfaces.bolus.BatchExecutor
-import app.aaps.core.interfaces.bolus.WizardBolusExecutor
+import app.aaps.core.interfaces.bolus.MasterActionExecutor
 import app.aaps.core.interfaces.bolus.WizardExecutor
 import app.aaps.core.interfaces.clientcontrol.ActionProgress
 import app.aaps.core.interfaces.clientcontrol.FailureReason
@@ -26,16 +27,20 @@ import app.aaps.core.interfaces.receivers.ReceiverStatusStore
 import app.aaps.core.interfaces.rx.events.EventMobileToWear
 import app.aaps.core.interfaces.rx.weardata.EventData
 import app.aaps.core.interfaces.rx.weardata.EventData.RunningModeList.AvailableRunningMode
+import app.aaps.core.interfaces.tempTargets.toJson
 import app.aaps.core.interfaces.ui.UiInteraction
 import app.aaps.core.interfaces.utils.TrendCalculator
 import app.aaps.core.keys.BooleanKey
+import app.aaps.core.keys.StringNonKey
 import app.aaps.core.keys.interfaces.TextRef
+import app.aaps.core.ui.CoreUiStrings
 import app.aaps.core.objects.runningMode.RunningModeGuard
 import app.aaps.core.objects.wizard.QuickWizard
 import app.aaps.core.objects.wizard.QuickWizardEntry
 import app.aaps.core.objects.wizard.QuickWizardMode
 import app.aaps.shared.tests.TestBaseWithProfile
 import com.google.common.truth.Truth.assertThat
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -43,11 +48,14 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.mockito.Mock
 import org.mockito.kotlin.any
+import org.mockito.kotlin.anyOrNull
 import org.mockito.kotlin.argumentCaptor
+import org.mockito.kotlin.doAnswer
 import org.mockito.kotlin.eq
 import org.mockito.kotlin.mock
 import org.mockito.kotlin.never
@@ -55,6 +63,7 @@ import org.mockito.kotlin.timeout
 import org.mockito.kotlin.verify
 import org.mockito.kotlin.verifyBlocking
 import org.mockito.kotlin.whenever
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Tests for the unified wear **manual-bolus** ([DataHandlerMobile.handleBolusPreCheck]) and
@@ -68,8 +77,9 @@ import org.mockito.kotlin.whenever
  * - the confirm round-trip carries **only the parked `bolusId`** (consume-once), never an echoed
  *   amount that a stale watch could resend,
  * - a `Prepared` is forwarded as a `ConfirmAction`; a `Rejected`/`Unconfirmed` becomes a `sendError`,
- * - on a client ([Config.AAPSCLIENT]) the handler emits a `ContactingMaster` spinner first and defers
- *   the confirm (no false local success); on a master it does neither.
+ * - the confirm is always deferred (no false local success): the watch waits for `RemoteDelivered`,
+ * - on a client ([Config.AAPSCLIENT]) the handler emits a `ContactingMaster` spinner first; on a master
+ *   it does not, because the prepare is local.
  *
  * The handlers are `internal` (not private) so they can be driven directly here, without scaffolding
  * the full RxBus wiring around DataHandlerMobile's 30+ constructor deps. The emitted [EventMobileToWear]
@@ -87,7 +97,7 @@ class DataHandlerMobileWearBolusTest : TestBaseWithProfile() {
     @Mock private lateinit var importExportPrefs: ImportExportPrefs
     @Mock private lateinit var pumpStatusProvider: PumpStatusProvider
     @Mock private lateinit var runningModeGuard: RunningModeGuard
-    @Mock private lateinit var wizardBolusExecutor: WizardBolusExecutor
+    @Mock private lateinit var masterActionExecutor: MasterActionExecutor
     @Mock private lateinit var batchExecutor: BatchExecutor
     @Mock private lateinit var wizardExecutor: WizardExecutor
     @Mock private lateinit var pump: PumpWithConcentration
@@ -100,7 +110,7 @@ class DataHandlerMobileWearBolusTest : TestBaseWithProfile() {
             loop, processedDeviceStatusData, receiverStatusStore, quickWizard, trendCalculator, dateUtil,
             constraintsChecker, activePlugin, commandQueue, fabricPrivacy, uiInteraction,
             persistenceLayer, importExportPrefs, decimalFormatter, pumpStatusProvider,
-            ch, runningModeGuard, wizardBolusExecutor, batchExecutor, wizardExecutor
+            ch, runningModeGuard, masterActionExecutor, batchExecutor, wizardExecutor
         )
         sut.automation = automation
         // Confirm-title + error-title + client-reject string all go through the single-arg gs().
@@ -108,6 +118,9 @@ class DataHandlerMobileWearBolusTest : TestBaseWithProfile() {
         whenever(rh.gs(any<TextRef>())).thenReturn("CONFIRM")
         whenever(activePlugin.activePump).thenReturn(pump)
         whenever(pump.isInitialized()).thenReturn(true)
+        // The phone-side gate every therapy command passes on its way from the bus to its handler.
+        // The tests that post onto the bus need it open; the gate itself is tested at the bottom.
+        whenever(preferences.get(BooleanKey.WearControl)).thenReturn(true)
     }
     /**
      * Collects the payloads the handler ships to the watch. UNDISPATCHED so the collector is
@@ -156,7 +169,7 @@ class DataHandlerMobileWearBolusTest : TestBaseWithProfile() {
         assertThat(bolus.carbsDurationHours).isEqualTo(0)
         assertThat(bolus.recordOnly).isFalse()
         // Insulin no longer goes through the LOCAL executor — it relays.
-        verifyBlocking(wizardBolusExecutor, never()) { prepareBatch(any()) }
+        verifyBlocking(masterActionExecutor, never()) { prepareBatch(any(), anyOrNull()) }
         // The round-trip carries only the parked bolusId + the master's lines — no echoed amount, no concatenated message.
         assertThat(confirm.returnCommand).isEqualTo(EventData.ActionBolusConfirmed(4242L))
         assertThat(confirm.message).isEmpty()
@@ -178,7 +191,7 @@ class DataHandlerMobileWearBolusTest : TestBaseWithProfile() {
         val sent = capturedConfirm { sut.handleBolusPreCheck(EventData.ActionBolusPreCheck(insulin = 1.0, carbs = 0)) }
         // No blanket local refusal any more — the handler attempts the relay; it did NOT go to the local executor.
         verifyBlocking(batchExecutor) { prepare(any(), any(), any()) }
-        verifyBlocking(wizardBolusExecutor, never()) { prepareBatch(any()) }
+        verifyBlocking(masterActionExecutor, never()) { prepareBatch(any(), anyOrNull()) }
         assertThat(sent.returnCommand).isInstanceOf(EventData.Error::class.java)
     }
     @Test fun `carbs-only bolus also relays through the role-transparent executor`() = runTest {
@@ -197,16 +210,41 @@ class DataHandlerMobileWearBolusTest : TestBaseWithProfile() {
         assertThat(events.any { it is EventData.ContactingMaster }).isTrue()
         assertThat(events.filterIsInstance<EventData.ConfirmAction>().single().deferConfirm).isTrue()
     }
-    @Test fun `bolus precheck on a master neither contacts nor defers`() = runTest {
-        // config.AAPSCLIENT defaults to false → local instant prepare, success shown locally on the watch.
+    @Test fun `bolus precheck on a master does not contact but defers the confirm`() = runTest {
+        // config.AAPSCLIENT defaults to false → local instant prepare, so no spinner before the confirm. The confirm
+        // is deferred all the same: the watch shows the success only when the phone says that it took the command.
         stubBatchPrepared(1L, lines = listOf(ConfirmationLine(ConfirmationRole.BOLUS, "Bolus: 1.0 U")))
         val events = captureAll { sut.handleBolusPreCheck(EventData.ActionBolusPreCheck(insulin = 1.0, carbs = 0)) }
         assertThat(events.none { it is EventData.ContactingMaster }).isTrue()
-        assertThat(events.filterIsInstance<EventData.ConfirmAction>().single().deferConfirm).isFalse()
+        assertThat(events.filterIsInstance<EventData.ConfirmAction>().single().deferConfirm).isTrue()
+    }
+    @Test fun `a confirm that the master applied tells the watch so`() {
+        // config.AAPSCLIENT defaults to false. eCarbs has no extra step after the commit, so only the answer is sent.
+        runBlocking { whenever(batchExecutor.commit(any(), any(), any(), any())).thenReturn(ActionProgress.Applied) }
+        val delivered = CompletableDeferred<Unit>()
+        val job = collectMobileToWear { if (it is EventData.RemoteDelivered) delivered.complete(Unit) }
+        rxBus.send(EventData.ActionECarbsConfirmed(5L))
+        runBlocking { withTimeout(2000) { delivered.await() } }
+        job.cancel()
+    }
+    @Test fun `a confirm that the master refused shows an error and no success on the watch`() {
+        runBlocking { whenever(batchExecutor.commit(any(), any(), any(), any())).thenReturn(ActionProgress.Rejected(FailureReason.NoPendingBolus, "gone")) }
+        val error = CompletableDeferred<EventData.ConfirmAction>()
+        // The collector runs on the thread that sends, the assert on the test thread
+        val delivered = AtomicBoolean(false)
+        val job = collectMobileToWear {
+            if (it is EventData.RemoteDelivered) delivered.set(true)
+            if (it is EventData.ConfirmAction) error.complete(it)
+        }
+        rxBus.send(EventData.ActionECarbsConfirmed(5L))
+        val sent = runBlocking { withTimeout(2000) { error.await() } }
+        job.cancel()
+        assertThat(sent.returnCommand).isInstanceOf(EventData.Error::class.java)
+        assertThat(sent.message).isEqualTo("gone")
+        assertThat(delivered.get()).isFalse()
     }
     @Test fun `bolus confirm relays the parked id through BatchExecutor commit`() {
         // The confirm runs through the async onEvent chain → timeout-verify (mirrors the other wiring tests).
-        // (Applied → RemoteDelivered to the watch is onCommitResult logic, gated on AAPSCLIENT; not captured here.)
         runBlocking { whenever(batchExecutor.commit(any(), any(), any(), any())).thenReturn(ActionProgress.Applied) }
         rxBus.send(EventData.ActionBolusConfirmed(5L))
         verifyBlocking(batchExecutor, timeout(2000)) { commit(eq(5L), any(), any(), any()) }
@@ -263,6 +301,57 @@ class DataHandlerMobileWearBolusTest : TestBaseWithProfile() {
         }
         verifyBlocking(batchExecutor, never()) { prepare(any(), any(), any()) }
         assertThat(sent.returnCommand).isInstanceOf(EventData.Error::class.java)
+    }
+    // --- Temp target presets for the picker on the watch ---------------------------------------------------
+    /** The fixed "eating soon" preset, then one preset of the wearer, as the phone stores them. */
+    private fun stubPresets() {
+        val presets = listOf(
+            TTPreset(id = "eatingsoon", reason = TT.Reason.EATING_SOON, targetValue = 90.0, duration = 45 * 60_000L, isDeletable = false),
+            TTPreset(id = "abc", name = "Bike", reason = TT.Reason.CUSTOM, targetValue = 140.0, duration = 90 * 60_000L)
+        )
+        whenever(preferences.get(StringNonKey.TempTargetPresets)).thenReturn(presets.toJson())
+    }
+    @Test fun `a preset by its id relays the target and the duration of that preset`() = runTest {
+        whenever(profileFunction.getUnits()).thenReturn(GlucoseUnit.MGDL)
+        stubPresets()
+        stubBatchPrepared(9L, lines = listOf(ConfirmationLine(ConfirmationRole.NORMAL, "Temporary target: 140 mg/dl (90 mins)")))
+        val confirm = capturedConfirm {
+            sut.handleTempTargetPreCheck(
+                EventData.ActionTempTargetPreCheck(EventData.ActionTempTargetPreCheck.TempTargetCommand.PRESET_ID, presetId = "abc")
+            )
+        }
+        verifyBlocking(batchExecutor) { prepare(eq(listOf(BatchAction.TempTarget(TT.Reason.CUSTOM.text, 140.0, 140.0, 90, 0))), any(), any()) }
+        assertThat(confirm.returnCommand).isEqualTo(EventData.ActionTempTargetConfirmed(9L))
+    }
+    @Test fun `a preset id that the phone no longer has sends an error and no relay`() = runTest {
+        whenever(profileFunction.getUnits()).thenReturn(GlucoseUnit.MGDL)
+        stubPresets()
+        val sent = capturedConfirm {
+            sut.handleTempTargetPreCheck(
+                EventData.ActionTempTargetPreCheck(EventData.ActionTempTargetPreCheck.TempTargetCommand.PRESET_ID, presetId = "gone")
+            )
+        }
+        verifyBlocking(batchExecutor, never()) { prepare(any(), any(), any()) }
+        assertThat(sent.returnCommand).isInstanceOf(EventData.Error::class.java)
+    }
+    @Test fun `the preset list goes to the watch in the order of the phone`() {
+        whenever(profileFunction.getUnits()).thenReturn(GlucoseUnit.MMOL)
+        stubPresets()
+        whenever(rh.gs(CoreUiStrings.eatingsoon)).thenReturn("Eating Soon")
+        // The targets as the phone writes them in its own unit, as in the status it sends
+        val eatingSoonTarget = profileUtil.toTargetRangeString(90.0, 90.0, GlucoseUnit.MGDL, GlucoseUnit.MMOL)
+        val bikeTarget = profileUtil.toTargetRangeString(140.0, 140.0, GlucoseUnit.MGDL, GlucoseUnit.MMOL)
+        val sent = captureAll { sut.sendTempTargetPresets() }
+        assertThat(sent).containsExactly(
+            EventData.TempTargetPresetList(
+                arrayListOf(
+                    // A fixed preset has no stored name: the phone sends the name it shows
+                    EventData.TempTargetPresetList.PresetEntry("eatingsoon", "Eating Soon", eatingSoonTarget, 45, EventData.TempTargetPresetList.Kind.EATING_SOON),
+                    EventData.TempTargetPresetList.PresetEntry("abc", "Bike", bikeTarget, 90, EventData.TempTargetPresetList.Kind.CUSTOM)
+                )
+            )
+        )
+        assertThat(eatingSoonTarget).isNotEqualTo(bikeTarget)
     }
     // --- Profile switch (unified onto the shared prepareBatch/confirm + applyProfileSwitch path) -----------
     @Test fun `profile switch precheck relays a ProfileSwitch batch and ships its bolusId + master lines`() = runTest {
@@ -338,6 +427,58 @@ class DataHandlerMobileWearBolusTest : TestBaseWithProfile() {
         val sent = capturedConfirm { sut.handleWizardPreCheck(EventData.ActionWizardPreCheck(carbs = 0, percentage = 100)) }
         assertThat(sent.returnCommand).isInstanceOf(EventData.Error::class.java)
         verifyBlocking(wizardExecutor, never()) { prepare(any(), any()) }
+    }
+    @Test fun `wizard precheck with a meal type splits the grams into carbs now and eCarbs`() = runTest {
+        // The watch sends the total and the type. The phone splits like its own wizard: pizza = 80 % now,
+        // 35 % as eCarbs after 60 min over 3 h. A watch without the type sends none, and bread keeps all carbs now.
+        val ads = mock<AutosensDataStore>()
+        whenever(iobCobCalculator.ads).thenReturn(ads)
+        whenever(ads.actualBg()).thenReturn(mock())
+        whenever(profileFunction.getUnits()).thenReturn(GlucoseUnit.MGDL)
+        whenever(preferences.get(any<BooleanKey>())).thenReturn(true)
+        stubWizardPrepared(555L, lines = emptyList())
+        capturedConfirm { sut.handleWizardPreCheck(EventData.ActionWizardPreCheck(carbs = 65, percentage = 100, carbsType = CarbsType.PIZZA)) }
+        val captor = argumentCaptor<WizardExecutor.WizardSource>()
+        verifyBlocking(wizardExecutor) { prepare(captor.capture(), any()) }
+        val inputs = (captor.firstValue as WizardExecutor.WizardSource.Manual).inputs
+        assertThat(inputs.carbs).isEqualTo(52)
+        assertThat(inputs.eCarbsGrams).isEqualTo(22)
+        assertThat(inputs.eCarbsDelayMinutes).isEqualTo(60)
+        assertThat(inputs.eCarbsDurationHours).isEqualTo(3)
+    }
+
+    @Test fun `wizard precheck with a carb time starts the eat reminder and moves the eCarbs with the meal`() = runTest {
+        // The watch's carb time page: the carbs come 15 min later and the alarm is on. The eCarbs of the
+        // meal type start relative to the meal, as on the phone (60 + 15).
+        val ads = mock<AutosensDataStore>()
+        whenever(iobCobCalculator.ads).thenReturn(ads)
+        whenever(ads.actualBg()).thenReturn(mock())
+        whenever(profileFunction.getUnits()).thenReturn(GlucoseUnit.MGDL)
+        whenever(preferences.get(any<BooleanKey>())).thenReturn(true)
+        stubWizardPrepared(555L, lines = emptyList())
+        capturedConfirm { sut.handleWizardPreCheck(EventData.ActionWizardPreCheck(carbs = 65, percentage = 100, carbsType = CarbsType.PIZZA, carbTime = 15, alarm = true)) }
+        val captor = argumentCaptor<WizardExecutor.WizardSource>()
+        verifyBlocking(wizardExecutor) { prepare(captor.capture(), any()) }
+        val inputs = (captor.firstValue as WizardExecutor.WizardSource.Manual).inputs
+        assertThat(inputs.carbTime).isEqualTo(15)
+        assertThat(inputs.alarm).isTrue()
+        assertThat(inputs.eCarbsDelayMinutes).isEqualTo(75)
+    }
+
+    @Test fun `wizard precheck drops the alarm when the carbs are not later`() = runTest {
+        // Nothing to wait for: the alarm only counts with a carb time in the future.
+        val ads = mock<AutosensDataStore>()
+        whenever(iobCobCalculator.ads).thenReturn(ads)
+        whenever(ads.actualBg()).thenReturn(mock())
+        whenever(profileFunction.getUnits()).thenReturn(GlucoseUnit.MGDL)
+        whenever(preferences.get(any<BooleanKey>())).thenReturn(true)
+        stubWizardPrepared(555L, lines = emptyList())
+        capturedConfirm { sut.handleWizardPreCheck(EventData.ActionWizardPreCheck(carbs = 30, percentage = 100, carbTime = 0, alarm = true)) }
+        val captor = argumentCaptor<WizardExecutor.WizardSource>()
+        verifyBlocking(wizardExecutor) { prepare(captor.capture(), any()) }
+        val inputs = (captor.firstValue as WizardExecutor.WizardSource.Manual).inputs
+        assertThat(inputs.carbTime).isEqualTo(0)
+        assertThat(inputs.alarm).isFalse()
     }
     // --- QuickWizard tile modes (branch on entry.mode() exactly like the phone's MainViewModel) -----------
     //
@@ -430,6 +571,25 @@ class DataHandlerMobileWearBolusTest : TestBaseWithProfile() {
         rxBus.send(EventData.SnoozeAlert(0L))
         verify(uiInteraction, timeout(2000)).stopAlarm("Muted from wear")
     }
+    @Test fun `onEventSync dispatches a posted DismissAlert to its handler`() {
+        // Dismiss on the watch is Dismiss on the phone: the alarm goes away, on every paired phone
+        rxBus.send(EventData.DismissAlert(0L, everywhere = true, source = "bg", key = "glucose"))
+        verify(uiInteraction, timeout(2000)).dismissAlarm("Dismissed from wear", "bg", "glucose")
+    }
+    @Test fun `a swipe on the watch, and Silence of an old watch app, only silence this phone`() {
+        rxBus.send(EventData.DismissAlert(0L))
+        verify(uiInteraction, timeout(2000)).stopAlarm("Silenced from wear")
+        verify(uiInteraction, never()).dismissAlarm(any(), anyOrNull(), anyOrNull())
+    }
+    @Test fun `a swipe on the watch that names its alarm silences only that one`() {
+        rxBus.send(EventData.DismissAlert(0L, source = "bg", key = "glucose"))
+        verify(uiInteraction, timeout(2000)).muteAlarm(null, "Swiped on wear", "bg", "glucose")
+        verify(uiInteraction, never()).stopAlarm(any())
+    }
+    @Test fun `onEventSync dispatches a posted MuteAlert to its handler`() {
+        rxBus.send(EventData.MuteAlert(0L, minutes = 5, source = "bg", key = "glucose"))
+        verify(uiInteraction, timeout(2000)).muteAlarm(5, "Silenced from wear for 5 min", "bg", "glucose")
+    }
     @Test fun `onEvent dispatches a posted ActionBolusPreCheck to the suspend handler`() {
         // onEvent wraps the handler in rxCompletable, which runs the coroutine off the posting thread —
         // hence a timeout verify rather than a synchronous capture. The unstubbed prepare() returns the
@@ -440,5 +600,36 @@ class DataHandlerMobileWearBolusTest : TestBaseWithProfile() {
     @Test fun `onEvent dispatches a posted ActionProfileSwitchPreCheck to the handler`() {
         rxBus.send(EventData.ActionProfileSwitchPreCheck(timeShift = 0, percentage = 110, duration = 30))
         verifyBlocking(batchExecutor, timeout(2000)) { prepare(any(), any(), any()) }
+    }
+    // --- Wear control gate (issue #5215) ------------------------------------------------------------------
+    //
+    // "Wear control" used to be enforced only by the watch UI hiding its buttons. The phone is the device
+    // the user flipped the switch on, so it must refuse a therapy command by itself - whatever the watch
+    // currently shows - and tell the watch, so no spinner is left hanging.
+    @Test fun `with Wear control off a posted therapy command is refused and never reaches the executor`() {
+        whenever(preferences.get(BooleanKey.WearControl)).thenReturn(false)
+        // The reply comes from the collector on Dispatchers.IO, so wait for it with the same window the wiring tests use.
+        val reply = CompletableDeferred<EventData>()
+        val job = collectMobileToWear { reply.complete(it) }
+        rxBus.send(EventData.ActionBolusPreCheck(insulin = 1.0, carbs = 10))
+        val sent = runBlocking { withTimeout(2000) { reply.await() } }
+        job.cancel()
+        verifyBlocking(batchExecutor, never()) { prepare(any(), any(), any()) }
+        assertThat((sent as EventData.ConfirmAction).returnCommand).isInstanceOf(EventData.Error::class.java)
+    }
+    @Test fun `with Wear control off a read-only request still runs`() {
+        // Status, resend, snooze and the like are not control: the watch keeps showing data with the switch off.
+        whenever(preferences.get(BooleanKey.WearControl)).thenReturn(false)
+        rxBus.send(EventData.SnoozeAlert(0L))
+        verify(uiInteraction, timeout(2000)).stopAlarm("Muted from wear")
+    }
+    @Test fun `rejectIfWearControlOff refuses with an Error reply when off and passes when on`() {
+        whenever(preferences.get(BooleanKey.WearControl)).thenReturn(false)
+        val refusedEvents = captureAll { assertThat(sut.rejectIfWearControlOff()).isTrue() }
+        assertThat((refusedEvents.single() as EventData.ConfirmAction).returnCommand).isInstanceOf(EventData.Error::class.java)
+
+        whenever(preferences.get(BooleanKey.WearControl)).thenReturn(true)
+        val passedEvents = captureAll { assertThat(sut.rejectIfWearControlOff()).isFalse() }
+        assertThat(passedEvents).isEmpty()
     }
 }

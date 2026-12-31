@@ -11,17 +11,20 @@ import app.aaps.core.data.time.T
 import app.aaps.core.interfaces.aps.GlucoseStatusSMB
 import app.aaps.core.interfaces.calibration.AddEntryResult
 import app.aaps.core.interfaces.calibration.CalibrationContext
+import app.aaps.core.interfaces.configuration.Config
 import app.aaps.core.interfaces.db.PersistenceLayer
 import app.aaps.core.interfaces.iob.GlucoseStatusProvider
 import app.aaps.core.interfaces.notifications.NotificationAction
 import app.aaps.core.interfaces.notifications.NotificationId
 import app.aaps.core.interfaces.notifications.NotificationLevel
 import app.aaps.core.interfaces.notifications.NotificationManager
-import app.aaps.core.interfaces.profile.ProfileUtil
-import app.aaps.core.interfaces.resources.ResourceHelper
+import app.aaps.core.interfaces.plugin.ActivePlugin
+import app.aaps.core.interfaces.plugin.EnforcedState
+import app.aaps.core.interfaces.source.BgSource
+import app.aaps.core.interfaces.source.CalibrationMode
 import app.aaps.core.interfaces.utils.DateUtil
-import app.aaps.core.keys.interfaces.TextRef
 import app.aaps.shared.tests.TestBase
+import app.aaps.shared.tests.generatedTextResolver
 import com.google.common.truth.Truth.assertThat
 import kotlinx.coroutines.test.runTest
 import org.junit.jupiter.api.BeforeEach
@@ -31,18 +34,20 @@ import org.mockito.kotlin.any
 import org.mockito.kotlin.anyOrNull
 import org.mockito.kotlin.argumentCaptor
 import org.mockito.kotlin.eq
+import org.mockito.kotlin.mock
 import org.mockito.kotlin.never
 import org.mockito.kotlin.verify
 import org.mockito.kotlin.whenever
 
 class LinearCalibrationPluginTest : TestBase() {
 
-    @Mock lateinit var rh: ResourceHelper
+    private val rh = generatedTextResolver("calibration" to CalibrationStringsValues::textOf)
     @Mock lateinit var dateUtil: DateUtil
     @Mock lateinit var persistenceLayer: PersistenceLayer
     @Mock lateinit var notificationManager: NotificationManager
     @Mock lateinit var glucoseStatusProvider: GlucoseStatusProvider
-    @Mock lateinit var profileUtil: ProfileUtil
+    @Mock lateinit var config: Config
+    @Mock lateinit var activePlugin: ActivePlugin
 
     private lateinit var plugin: LinearCalibrationPlugin
 
@@ -59,11 +64,72 @@ class LinearCalibrationPluginTest : TestBase() {
         whenever(persistenceLayer.getTherapyEventDataFromToTime(any(), any())).thenReturn(emptyList())
         whenever(persistenceLayer.getValidCalibrationEntriesSince(any())).thenReturn(emptyList())
         plugin = LinearCalibrationPlugin(
-            aapsLogger, rh, dateUtil, persistenceLayer, notificationManager, glucoseStatusProvider, rxBus, profileUtil
+            aapsLogger, rh, dateUtil, persistenceLayer, notificationManager, glucoseStatusProvider, rxBus, config, activePlugin
         )
     }
 
+    // ------------ enforcement ------------
+
+    /** The active BG source and its calibration mode. A Mockito mock does not run interface defaults. */
+    private fun bgSource(mode: CalibrationMode) {
+        val source = mock<BgSource>()
+        whenever(source.calibrationMode).thenReturn(mode)
+        whenever(activePlugin.activeBgSource).thenReturn(source)
+    }
+
+    /** A CGM driver or xDrip takes the value: its readings come back calibrated, a fit on top would correct them twice. */
+    @Test
+    fun isOff_whileTheSourceTakesTheCalibrations() {
+        bgSource(CalibrationMode.SOURCE)
+        assertThat(plugin.enforcedState()).isEqualTo(EnforcedState.Disabled)
+    }
+
+    /** The vendor app calibrates its sensor: the same. */
+    @Test
+    fun isOff_whileTheVendorAppCalibrates() {
+        bgSource(CalibrationMode.OWN_APP)
+        assertThat(plugin.enforcedState()).isEqualTo(EnforcedState.Disabled)
+    }
+
+    /** The pump calibrates its sensor: the same. */
+    @Test
+    fun isOff_whileThePumpCalibrates() {
+        bgSource(CalibrationMode.PUMP)
+        assertThat(plugin.enforcedState()).isEqualTo(EnforcedState.Disabled)
+    }
+
+    @Test
+    fun isTheUsersChoice_withASourceThatDoesNotCalibrate() {
+        bgSource(CalibrationMode.AAPS)
+        assertThat(plugin.enforcedState()).isNull()
+    }
+
+    /** Before the first plugin election there is no BG source, and reading it throws: the enforcement must not. */
+    @Test
+    fun isTheUsersChoice_beforeABgSourceIsElected() {
+        whenever(activePlugin.activeBgSource).thenThrow(IllegalStateException("No bg source selected"))
+        assertThat(plugin.enforcedState()).isNull()
+    }
+
     // ------------ calibrate() ------------
+
+    /**
+     * The plugin was elected while the source left calibration to AAPS. Then the source learned it calibrates itself
+     * (the notification reader at its first reading). No fit on top, even before the next election.
+     */
+    @Test
+    fun calibrate_sourceThatCalibratesItself_returnsIdentity() = runTest {
+        bgSource(CalibrationMode.OWN_APP)
+        whenever(persistenceLayer.getValidCalibrationEntriesSince(any())).thenReturn(
+            listOf(
+                entry(sensor = 100.0, fs = 110.0, ageDays = 1L),
+                entry(sensor = 200.0, fs = 220.0, ageDays = 1L)
+            )
+        )
+        val data = bucketed(listOf(now to 150.0))
+        plugin.calibrate(data, CalibrationContext.NONE)
+        assertThat(data[0].calibrated).isNull()
+    }
 
     @Test
     fun calibrate_emptyData_returnsEmpty() = runTest {
@@ -197,7 +263,6 @@ class LinearCalibrationPluginTest : TestBase() {
 
     @Test
     fun calibrate_gapDetected_postsNotification() = runTest {
-        whenever(rh.gs(any<TextRef>(), any())).thenReturn("Possible sensor change")
         // Gap of 60min between data[0] and data[1]; default sessionStart is 12h ago so gap is within session
         val data = mutableListOf(
             value(now, 150.0),
@@ -207,6 +272,27 @@ class LinearCalibrationPluginTest : TestBase() {
         plugin.calibrate(data, CalibrationContext.NONE)
         verify(notificationManager).post(
             eq(NotificationId.SENSOR_CHANGE_DETECTED),
+            any<String>(),
+            any<NotificationLevel>(),
+            any<Int>(),
+            anyOrNull(),
+            any<List<NotificationAction>>(),
+            anyOrNull()
+        )
+    }
+
+    // The notice's button writes a sensor change. On a client it would stay there, so only the master asks.
+    @Test
+    fun calibrate_gapOnClient_postsNoNotification() = runTest {
+        whenever(config.AAPSCLIENT).thenReturn(true)
+        val data = mutableListOf(
+            value(now, 150.0),
+            value(now - T.mins(60).msecs(), 150.0),
+            value(now - T.mins(65).msecs(), 150.0)
+        )
+        plugin.calibrate(data, CalibrationContext.NONE)
+        verify(notificationManager, never()).post(
+            any<NotificationId>(),
             any<String>(),
             any<NotificationLevel>(),
             any<Int>(),
@@ -240,7 +326,6 @@ class LinearCalibrationPluginTest : TestBase() {
 
     @Test
     fun calibrate_notificationAction_insertsSensorChange() = runTest {
-        whenever(rh.gs(any<TextRef>(), any())).thenReturn("Possible sensor change")
         whenever(persistenceLayer.insertPumpTherapyEventIfNewByTimestamp(any(), any(), any(), any(), any(), any()))
             .thenReturn(PersistenceLayer.TransactionResult())
         val data = mutableListOf(

@@ -10,7 +10,7 @@ import app.aaps.wear.interaction.actions.BackgroundActionActivity
 import app.aaps.wear.interaction.actions.BolusActivity
 import app.aaps.wear.interaction.actions.CarbActivity
 import app.aaps.wear.interaction.actions.ECarbActivity
-import app.aaps.wear.interaction.actions.TempTargetActivity
+import app.aaps.wear.interaction.actions.TempTargetPickerActivity
 import app.aaps.wear.interaction.actions.TreatmentActivity
 import app.aaps.wear.interaction.actions.WizardActivity
 import dev.zacsweers.metro.AppScope
@@ -18,7 +18,8 @@ import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.SingleIn
 
 @SingleIn(AppScope::class)
-class ActionSource @Inject constructor(context: Context, sp: SP, aapsLogger: AAPSLogger) : StaticTileSource(context, sp, aapsLogger) {
+@Inject
+class ActionSource(context: Context, sp: SP, aapsLogger: AAPSLogger) : StaticTileSource(context, sp, aapsLogger) {
 
     override val preferencePrefix = "tile_action_"
 
@@ -61,7 +62,7 @@ class ActionSource @Inject constructor(context: Context, sp: SP, aapsLogger: AAP
                 buttonText = resources.getString(R.string.menu_tempt),
                 settingLabel = resources.getString(R.string.menu_tempt_long),
                 iconRes = R.drawable.ic_temptarget_flat,
-                activityClass = TempTargetActivity::class.java.name,
+                activityClass = TempTargetPickerActivity::class.java.name,
             ),
             StaticAction(
                 settingName = "profile_switch",

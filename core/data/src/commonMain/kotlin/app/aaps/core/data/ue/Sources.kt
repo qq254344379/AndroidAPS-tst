@@ -29,6 +29,7 @@ enum class Sources {
     BG,                 //From BG plugin => Add One Source per BG Source for Calibration or Sensor Change
     Aidex,
     Dexcom,
+    DexcomG7,
     Eversense,
     Glimp,
     MM640g,
@@ -58,13 +59,15 @@ enum class Sources {
     DanaRv2,
     DanaRS,
     DanaI,
+    DanaI2,
     DiaconnG8,
     Insight,
     Combo,
     Medtronic,
     Omnipod,            //No entry currently
     OmnipodEros,
-    OmnipodDash,        //No entry currently
+    OmnipodDash,
+    Omnipod5,
     EOPatch2,
     Equil,
     Medtrum,
@@ -83,6 +86,8 @@ enum class Sources {
     Garmin,
     Scene,              //From Scene activation
     Database,           // for PersistenceLayer
+
+    Carelevo,
     Unknown             //if necessary
     ;
 }

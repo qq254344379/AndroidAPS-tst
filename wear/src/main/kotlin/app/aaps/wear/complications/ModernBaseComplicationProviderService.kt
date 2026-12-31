@@ -14,21 +14,23 @@ import app.aaps.core.interfaces.di.injectMetroMembers
 import app.aaps.core.interfaces.logging.AAPSLogger
 import app.aaps.core.interfaces.logging.LTag
 import app.aaps.core.interfaces.rx.weardata.EventData
-import app.aaps.wear.data.ComplicationData as ComplicationStore
 import app.aaps.wear.data.ComplicationDataRepository
-import app.aaps.wear.di.WearMetroService
 import app.aaps.wear.interaction.utils.Constants
 import app.aaps.wear.interaction.utils.DisplayFormat
 import app.aaps.wear.interaction.utils.WearUtil
 import dev.zacsweers.metro.HasMemberInjections
 import dev.zacsweers.metro.Inject
-import java.time.Instant
-import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import java.time.Instant
+import java.util.concurrent.TimeUnit
+import app.aaps.wear.data.ComplicationData as ComplicationStore
+
+/** How much later than the reading a count-up text starts, so that it shows whole minutes rounded down. */
+internal const val COUNT_UP_SHIFT_MS = 60_000L
 
 /**
  * Modern base class for complications using DataStore and AndroidX Wear APIs
@@ -51,10 +53,10 @@ abstract class ModernBaseComplicationProviderService : ComplicationDataSourceSer
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
-    // Not derived from WearMetroService, so inject here for every concrete subclass. AndroidInjection
-    // resolves the injector by this instance's concrete runtime class, so each subclass is injected
-    // through its own @ContributesAndroidInjector binding in WearServicesModule — kept in the base to
-    // avoid duplicating the identical override in every complication.
+    // Not derived from WearMetroService, so inject here for every concrete subclass. The injector is
+    // resolved by this instance's concrete runtime class, so each subclass needs its own entry in
+    // WearMemberInjectors even when it adds no injected field of its own - kept in the base to avoid
+    // duplicating the identical override in every complication.
     override fun onCreate() {
         injectMetroMembers(this)
         super.onCreate()
@@ -64,7 +66,7 @@ abstract class ModernBaseComplicationProviderService : ComplicationDataSourceSer
      * Build complication data using modern DataStore-backed data models
      *
      * Supports multiple datasets for AAPSClient mode:
-     * - Dataset 0 (data.bgData, data.statusData): Primary AndroidAPS instance
+     * - Dataset 0 (data.bgData, data.statusData): Primary AAPS instance
      * - Dataset 1 (data.bgData1, data.statusData1): AAPSClient1 (follower mode)
      * - Dataset 2 (data.bgData2, data.statusData2): AAPSClient2 (follower mode)
      *
@@ -268,15 +270,20 @@ abstract class ModernBaseComplicationProviderService : ComplicationDataSourceSer
      *
      * @param timeStamp Epoch millis the count-up is measured from (typically the BG reading time)
      * @param text Text containing the `^1` placeholder, e.g. `"^1 +0.1"` or `"120↗ ^1 +2.5"`
+     * @param displayAsNow What the system writes before the first whole minute: the word "Now" in the language
+     * of the watch, or with false the number, "0m". False for a text with more words, as "0m ago".
      */
-    fun buildCountUpText(timeStamp: Long, text: String): TimeDifferenceComplicationText =
-        // SHORT_SINGLE_UNIT rounds to nearest; adding 30_000ms makes it round down instead,
-        // matching CWF, AAPS overview, and BgGraphActivity
+    fun buildCountUpText(timeStamp: Long, text: String, displayAsNow: Boolean = true): TimeDifferenceComplicationText =
+        // SHORT_SINGLE_UNIT rounds up to the next whole minute (`TimeDifferenceText.roundUpToUnit`). A count that
+        // starts one minute later is therefore the age in whole minutes, rounded down, as CWF, the AAPS overview
+        // and BgGraphActivity show it. With 30 s the count was half a minute ahead of them: "3m" at 2 min 30 s.
+        // Rounded down, a 5 minute sensor reads "6m" only when its next reading is a full minute late.
         TimeDifferenceComplicationText.Builder(
             style = TimeDifferenceStyle.SHORT_SINGLE_UNIT,
-            countUpTimeReference = CountUpTimeReference(Instant.ofEpochMilli(timeStamp + 30_000L))
+            countUpTimeReference = CountUpTimeReference(Instant.ofEpochMilli(timeStamp + COUNT_UP_SHIFT_MS))
         )
             .setMinimumTimeUnit(TimeUnit.MINUTES)
+            .apply { if (!displayAsNow) setDisplayAsNow(false) }
             .setText(text)
             .build()
 

@@ -6,7 +6,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.tooling.preview.Preview
 import app.aaps.core.interfaces.plugin.PermissionGroup
-import app.aaps.core.keys.interfaces.TextRef
 import app.aaps.ui.UiStrings
 
 @Preview(showBackground = true)
@@ -38,12 +37,23 @@ internal fun PermissionsSheetContentPreview() {
             ),
             granted = true
         ),
+        PermissionItem(
+            group = PermissionGroup(
+                permissions = listOf("android.permission.SYSTEM_ALERT_WINDOW"),
+                rationaleTitle = UiStrings.permission_recommended,
+                rationaleDescription = UiStrings.permission_sheet_subtitle,
+                special = true,
+                optional = true,
+            ),
+            granted = false
+        ),
     )
     MaterialTheme {
         PermissionsSheetContent(
             items = items,
             snackbarHostState = remember { SnackbarHostState() },
             onRequestPermission = {},
+            onDecline = {},
         )
     }
 }

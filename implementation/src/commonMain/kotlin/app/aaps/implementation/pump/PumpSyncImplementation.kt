@@ -13,12 +13,17 @@ import app.aaps.core.data.time.T
 import app.aaps.core.data.ue.Action
 import app.aaps.core.data.ue.Sources
 import app.aaps.core.data.ue.ValueWithUnit
+import app.aaps.core.interfaces.alerts.Alerts
+import app.aaps.core.interfaces.alerts.CoreAlert
+import app.aaps.core.interfaces.configuration.Config
+import app.aaps.core.interfaces.configuration.awaitInitialized
 import app.aaps.core.interfaces.db.PersistenceLayer
 import app.aaps.core.interfaces.logging.AAPSLogger
 import app.aaps.core.interfaces.logging.LTag
 import app.aaps.core.interfaces.notifications.NotificationId
 import app.aaps.core.interfaces.notifications.NotificationManager
 import app.aaps.core.interfaces.plugin.ActivePlugin
+import app.aaps.core.interfaces.profile.EffectiveProfile
 import app.aaps.core.interfaces.profile.ProfileFunction
 import app.aaps.core.interfaces.pump.PumpInsulin
 import app.aaps.core.interfaces.pump.PumpRate
@@ -28,7 +33,6 @@ import app.aaps.core.interfaces.utils.DateUtil
 import app.aaps.core.keys.LongNonKey
 import app.aaps.core.keys.StringNonKey
 import app.aaps.core.keys.interfaces.Preferences
-import app.aaps.core.keys.interfaces.TextRef
 import app.aaps.core.objects.extensions.asAnnouncement
 import app.aaps.core.objects.profile.ProfileSealed
 import app.aaps.core.ui.CoreUiStrings
@@ -38,26 +42,62 @@ import dev.zacsweers.metro.ContributesBinding
 import dev.zacsweers.metro.Inject
 
 @ContributesBinding(AppScope::class)
-class PumpSyncImplementation @Inject constructor(
+@Inject
+class PumpSyncImplementation(
     private val aapsLogger: AAPSLogger,
     private val dateUtil: DateUtil,
     private val preferences: Preferences,
     private val notificationManager: NotificationManager,
     private val profileFunction: ProfileFunction,
     private val persistenceLayer: PersistenceLayer,
-    private val activePlugin: ActivePlugin
+    private val activePlugin: ActivePlugin,
+    private val config: Config,
+    // A provider, as in CommandQueueImplementation: the alert core reaches PumpSync
+    private val alerts: () -> Alerts
 ) : PumpSync {
+
+    /**
+     * The profile a pump record is stored with. Null means the record is dropped, and that is logged as a warning.
+     *
+     * Until the app has finished starting there is no profile (see `ProfileFunctionImpl.getProfile`), so a record a
+     * driver stores during the start waits for it, at most 30 s. It used to be dropped at once with only a debug line,
+     * and the driver could not tell: `false` also means "already stored", so it went on. Seen on a real pump, whose
+     * history read at app start lost a bolus for good.
+     *
+     * A pump clock can be some seconds behind the phone. A command sent right after the first profile then has a time
+     * just before it, and the record was dropped (a Dana temp basal in CI, whose driver then reported the temp basal as
+     * failed). Such a record takes the first profile.
+     */
+    private suspend fun profileForRecord(time: Long, record: String): EffectiveProfile? {
+        config.awaitInitialized()
+        val profile = profileFunction.getProfile(time)
+            ?: profileFunction.getProfile(time + PUMP_CLOCK_BEHIND)?.also {
+                aapsLogger.debug(LTag.DATABASE, "$record ${dateUtil.dateAndTimeAndSecondsString(time)} is just before the first profile. Stored with it.")
+            }
+        if (profile == null) aapsLogger.warn(LTag.DATABASE, "Storing of $record ${dateUtil.dateAndTimeAndSecondsString(time)} ignored. No profile running.")
+        return profile
+    }
 
     override fun connectNewPump(endRunning: Boolean) {
         if (endRunning) {
             kotlinx.coroutines.runBlocking {
+                // Ended with no pump end id: the pump did not stop them, AAPS stops counting them. When the same pump
+                // comes back with nothing in between, its start records put back their length (startInAaps).
                 expectedPumpState().temporaryBasal?.let {
-                    syncStopTemporaryBasalWithPumpId(dateUtil.now(), dateUtil.now(), it.pumpType, it.pumpSerial)
+                    persistenceLayer.syncPumpCancelTemporaryBasalIfAny(dateUtil.now(), null, it.pumpType, it.pumpSerial)
                 }
                 expectedPumpState().extendedBolus?.let {
-                    syncStopExtendedBolusWithPumpId(dateUtil.now(), dateUtil.now(), it.pumpType, it.pumpSerial)
+                    persistenceLayer.syncPumpStopExtendedBolusWithPumpId(dateUtil.now(), null, it.pumpType, it.pumpSerial)
                 }
+                // No pump confirms them any more: a pump that comes back is read only from its new registration.
+                val kept = persistenceLayer.confirmTemporaryIds()
+                if (kept > 0) aapsLogger.debug(LTag.PUMP, "Pump change: $kept records kept with their temporary id as pump id")
             }
+            // "Profile not set in the pump" was about the pump that is gone. It ends only when a profile write works, and
+            // the new pump may get its basal another way (a pod during its activation) or never fail at all (the virtual
+            // pump), so it stayed and rang after each silence. The new pump gets its profile when it is set up; if that
+            // write fails, the alert comes again. A pump switch in the configuration also comes here.
+            CoreAlert.PROFILE_UPDATE_FAILED.resolve(alerts())
         }
         preferences.remove(StringNonKey.ActivePumpType)
         preferences.remove(StringNonKey.ActivePumpSerialNumber)
@@ -69,6 +109,22 @@ class PumpSyncImplementation @Inject constructor(
         val storedSerial = preferences.get(StringNonKey.ActivePumpSerialNumber)
         if (activePlugin.activePump.selectedActivePump() is VirtualPump) return true
         if (type.description == storedType && serialNumber == storedSerial) return true
+        // A pump that has not been talked to yet does not know its own serial: Dana keeps
+        // `DanaPump.serialNumber` as "" and Diaconn keeps `serialNo` as 0 until the first connection,
+        // and both are plain in-memory fields that start empty on every app start. That is "I do not
+        // know yet", and reporting it as "a different pump" was doing real damage on an unchanged
+        // one - the only caller answers a false here by ending the running temporary basal and
+        // extended bolus in the database while the pump carries on delivering them, wiping the pump
+        // identity (so history older than the re-registration is then ignored) and failing whatever
+        // was queued.
+        //
+        // Saying "not changed" when the pump really did change is the safe direction, because it is
+        // caught: the serial arrives with the first history record and `confirmActivePump` rejects
+        // records that do not match, with a WRONG_PUMP_DATA notification. Nothing is silently mixed.
+        if (serialNumber.isBlank()) {
+            aapsLogger.debug(LTag.PUMP, "verifyPumpIdentification: $type has not reported its serial yet, treating as unchanged")
+            return true
+        }
         aapsLogger.debug(LTag.PUMP, "verifyPumpIdentification failed for $type $serialNumber")
         return false
     }
@@ -88,11 +144,16 @@ class PumpSyncImplementation @Inject constructor(
 
         // If no value stored assume we start using new pump from now
         if (storedType.isEmpty() || storedSerial.isEmpty()) {
+            // Allow data up to 1 min older than the registration, and ignore older history. The same limit is
+            // stored for the records that follow: a driver can write several records with the same time in one
+            // go (the Equil wizard writes a cannula change and then an insulin change). With "now" stored here,
+            // the first record registered the pump and the second one was dropped as too old.
+            val allowedFrom = dateUtil.now() - T.mins(1).msecs()
             aapsLogger.debug(LTag.PUMP, "Registering new pump ${type.description} $serialNumber")
             preferences.put(StringNonKey.ActivePumpType, type.description)
             preferences.put(StringNonKey.ActivePumpSerialNumber, serialNumber)
-            preferences.put(LongNonKey.ActivePumpChangeTimestamp, dateUtil.now()) // allow only data newer than register time (ie. ignore older history)
-            return timestamp > dateUtil.now() - T.mins(1).msecs() // allow first record to be 1 min old
+            preferences.put(LongNonKey.ActivePumpChangeTimestamp, allowedFrom)
+            return timestamp >= allowedFrom
         }
 
         if (activePlugin.activePump.selectedActivePump() is VirtualPump || (type.description == storedType && serialNumber == storedSerial && timestamp >= storedTimestamp)) {
@@ -109,6 +170,75 @@ class PumpSyncImplementation @Inject constructor(
             } ${type.description} $serialNumber"
         )
         return false
+    }
+
+    private fun isRegisteredPump(type: PumpType, serialNumber: String): Boolean =
+        type.description == preferences.get(StringNonKey.ActivePumpType) && serialNumber == preferences.get(StringNonKey.ActivePumpSerialNumber)
+
+    /**
+     * When a temporary basal or an extended bolus of the active pump starts in AAPS, or null when it is not taken.
+     *
+     * One that began before the pump was registered, and still ran then, starts at the registration. AAPS first
+     * talked to the pump then; what it gave before is not known, it may not even have been on the body yet. It used
+     * to be dropped, and AAPS showed no temp basal while the pump ran one.
+     *
+     * [recordedBefore] tells about the entry with this pump id that AAPS has from before the registration, or gives null
+     * when there is none. Such an entry was recorded under an earlier registration and ended at the change of pump.
+     * - Nothing but the change ended it (no pump end id) and nothing came after it: the same pump is back, with no other
+     *   pump in between. It was unpaired and paired again, or it could not be reached and was removed. The pump ran it
+     *   all the time, so the entry gets its whole length back from this record. A Dana is paired again only after an
+     *   unpair, and AAPS showed no temp basal while the pump ran one.
+     * - Otherwise the pump ended it, or another pump was used in between. Moving it to the registration would lose what
+     *   was given before, so it is left as it is.
+     */
+    private suspend fun startInAaps(timestamp: Long, duration: Long, type: PumpType, serialNumber: String, recordedBefore: suspend (from: Long, to: Long) -> Earlier?): Long? {
+        if (confirmActivePump(timestamp, type, serialNumber)) return timestamp
+        val registeredFrom = preferences.get(LongNonKey.ActivePumpChangeTimestamp)
+        if (!isRegisteredPump(type, serialNumber) || timestamp >= registeredFrom || timestamp + duration <= registeredFrom) return null
+        val earlier = recordedBefore(timestamp, registeredFrom - 1)
+        if (earlier == null) {
+            aapsLogger.debug(LTag.PUMP, "Still running when the pump was registered: taken from ${dateUtil.dateAndTimeAndSecondsString(registeredFrom)}")
+            return registeredFrom
+        }
+        if (!earlier.endedByPump && !earlier.followed) {
+            aapsLogger.debug(LTag.PUMP, "Still running when the same pump was registered again, ended only by the pump change: put back")
+            return timestamp
+        }
+        aapsLogger.debug(LTag.PUMP, "Still running when the pump was registered, but recorded before: left as it is")
+        return null
+    }
+
+    /**
+     * An entry with the same pump id that AAPS has from before the registration, see [startInAaps].
+     *
+     * @param endedByPump it has a pump end id: the pump's stop record or the next record of the pump ended it
+     * @param followed another entry of the same kind, of any pump, started after it
+     */
+    private class Earlier(val endedByPump: Boolean, val followed: Boolean)
+
+    /**
+     * When a stop of the active pump is taken, or null when it is not.
+     *
+     * A stop from before the registration still ends what [startInAaps] took from the registration on: a pump that
+     * reads its history sends the start of a temp basal with its whole length, and its stop as another record. An entry
+     * that [startInAaps] put back started before the registration: a stop after its start ends it at the stop. A stop at
+     * its start belongs to the entry before it.
+     * [startedAt] is when the entry of this pump that runs at a time started, or null when none runs.
+     */
+    private suspend fun stopInAaps(timestamp: Long, type: PumpType, serialNumber: String, startedAt: suspend (Long) -> Long?): Long? {
+        if (confirmActivePump(timestamp, type, serialNumber)) return timestamp
+        val registeredFrom = preferences.get(LongNonKey.ActivePumpChangeTimestamp)
+        if (!isRegisteredPump(type, serialNumber) || timestamp >= registeredFrom) return null
+        val start = startedAt(registeredFrom) ?: return null
+        if (start == registeredFrom) {
+            aapsLogger.debug(LTag.PUMP, "Stopped before the pump was registered: ends what was taken from ${dateUtil.dateAndTimeAndSecondsString(registeredFrom)}")
+            return registeredFrom
+        }
+        if (timestamp > start) {
+            aapsLogger.debug(LTag.PUMP, "Stopped before the pump was registered: ends what was put back, at ${dateUtil.dateAndTimeAndSecondsString(timestamp)}")
+            return timestamp
+        }
+        return null
     }
 
     override suspend fun expectedPumpState(): PumpSync.PumpState {
@@ -154,7 +284,7 @@ class PumpSyncImplementation @Inject constructor(
 
     override suspend fun addBolusWithTempId(timestamp: Long, amount: PumpInsulin, temporaryId: Long, type: BS.Type, pumpType: PumpType, pumpSerial: String): Boolean {
         if (!confirmActivePump(timestamp, pumpType, pumpSerial)) return false
-        val bolus = profileFunction.getProfile(timestamp)?.let { profile ->
+        val bolus = profileForRecord(timestamp, "bolus $amount")?.let { profile ->
             BS(
                 timestamp = timestamp,
                 amount = if (type == BS.Type.PRIMING) amount.cU else amount.iU(concentration = profile.insulinConcentration()),
@@ -166,17 +296,14 @@ class PumpSyncImplementation @Inject constructor(
                 ),
                 iCfg = profile.iCfg
             )
-        } ?: run {
-            aapsLogger.debug(LTag.DATABASE, "Storing of bolus $amount ${dateUtil.dateAndTimeAndSecondsString(timestamp)} ignored. No profile running.")
-            return false
-        }
+        } ?: return false
         val result = persistenceLayer.insertBolusWithTempId(bolus)
         return result.inserted.isNotEmpty()
     }
 
     override suspend fun syncBolusWithTempId(timestamp: Long, amount: PumpInsulin, temporaryId: Long, type: BS.Type?, pumpId: Long?, pumpType: PumpType, pumpSerial: String): Boolean {
         if (!confirmActivePump(timestamp, pumpType, pumpSerial)) return false
-        val bolus = profileFunction.getProfile(timestamp)?.let { profile ->
+        val bolus = profileForRecord(timestamp, "bolus $amount")?.let { profile ->
             BS(
                 timestamp = timestamp,
                 amount = if (type == BS.Type.PRIMING) amount.cU else amount.iU(concentration = profile.insulinConcentration()),
@@ -189,17 +316,14 @@ class PumpSyncImplementation @Inject constructor(
                 ),
                 iCfg = profile.iCfg
             )
-        } ?: run {
-            aapsLogger.debug(LTag.DATABASE, "Storing of bolus $amount ${dateUtil.dateAndTimeAndSecondsString(timestamp)} ignored. No profile running.")
-            return false
-        }
+        } ?: return false
         val result = persistenceLayer.syncPumpBolusWithTempId(bolus, type)
         return result.updated.isNotEmpty()
     }
 
     override suspend fun syncBolusWithPumpId(timestamp: Long, amount: PumpInsulin, type: BS.Type?, pumpId: Long, pumpType: PumpType, pumpSerial: String): Boolean {
         if (!confirmActivePump(timestamp, pumpType, pumpSerial)) return false
-        val bolus = profileFunction.getProfile(timestamp)?.let { profile ->
+        val bolus = profileForRecord(timestamp, "bolus $amount")?.let { profile ->
             BS(
                 timestamp = timestamp,
                 amount = if (type == BS.Type.PRIMING) amount.cU else amount.iU(concentration = profile.insulinConcentration()),
@@ -211,10 +335,7 @@ class PumpSyncImplementation @Inject constructor(
                 ),
                 iCfg = profile.iCfg
             )
-        } ?: run {
-            aapsLogger.debug(LTag.DATABASE, "Storing of bolus $amount ${dateUtil.dateAndTimeAndSecondsString(timestamp)} ignored. No profile running.")
-            return false
-        }
+        } ?: return false
         val result = persistenceLayer.syncPumpBolus(bolus, type)
         return result.inserted.isNotEmpty()
     }
@@ -317,12 +438,16 @@ class PumpSyncImplementation @Inject constructor(
         pumpType: PumpType,
         pumpSerial: String
     ): Boolean {
-        if (!confirmActivePump(timestamp, pumpType, pumpSerial)) return false
-        val temporaryBasal = profileFunction.getProfile(timestamp)?.let { profile ->
+        val start = startInAaps(timestamp, duration, pumpType, pumpSerial) { from, to ->
+            persistenceLayer.getTemporaryBasalsStartingFromTimeToTime(from, to, true)
+                .firstOrNull { it.ids.pumpId == pumpId && it.ids.pumpType == pumpType && it.ids.pumpSerial == pumpSerial }
+                ?.let { Earlier(endedByPump = it.ids.endId != null, followed = persistenceLayer.getTemporaryBasalsStartingFromTime(it.timestamp + 1, true).isNotEmpty()) }
+        } ?: return false
+        val temporaryBasal = profileForRecord(start, "temporary basal $rate")?.let { profile ->
             TB(
-                timestamp = timestamp,
+                timestamp = start,
                 rate = rate.iU(concentration = profile.insulinConcentration(), isAbsolute = isAbsolute),
-                duration = duration,
+                duration = duration - (start - timestamp),
                 type = type?.toDbType() ?: TB.Type.NORMAL,
                 isAbsolute = isAbsolute,
                 ids = IDs(
@@ -331,17 +456,17 @@ class PumpSyncImplementation @Inject constructor(
                     pumpSerial = pumpSerial
                 )
             )
-        } ?: run {
-            aapsLogger.debug(LTag.DATABASE, "Storing of TemporaryBasal $rate ${dateUtil.dateAndTimeAndSecondsString(timestamp)} ignored. No profile running.")
-            return false
-        }
+        } ?: return false
         val result = persistenceLayer.syncPumpTemporaryBasal(temporaryBasal, type?.toDbType())
         return result.inserted.isNotEmpty()
     }
 
     override suspend fun syncStopTemporaryBasalWithPumpId(timestamp: Long, endPumpId: Long, pumpType: PumpType, pumpSerial: String, ignorePumpIds: Boolean): Boolean {
-        if (!ignorePumpIds && !confirmActivePump(timestamp, pumpType, pumpSerial)) return false
-        val result = persistenceLayer.syncPumpCancelTemporaryBasalIfAny(timestamp, endPumpId, pumpType, pumpSerial)
+        val at = if (ignorePumpIds) timestamp
+        else stopInAaps(timestamp, pumpType, pumpSerial) { time ->
+            persistenceLayer.getTemporaryBasalActiveAt(time)?.takeIf { it.ids.pumpType == pumpType && it.ids.pumpSerial == pumpSerial }?.timestamp
+        } ?: return false
+        val result = persistenceLayer.syncPumpCancelTemporaryBasalIfAny(at, endPumpId, pumpType, pumpSerial)
         return result.updated.isNotEmpty()
     }
 
@@ -356,7 +481,7 @@ class PumpSyncImplementation @Inject constructor(
         pumpSerial: String
     ): Boolean {
         if (!confirmActivePump(timestamp, pumpType, pumpSerial)) return false
-        val temporaryBasal = profileFunction.getProfile(timestamp)?.let { profile ->
+        val temporaryBasal = profileForRecord(timestamp, "temporary basal $rate")?.let { profile ->
             TB(
                 timestamp = timestamp,
                 rate = rate.iU(concentration = profile.insulinConcentration(), isAbsolute = isAbsolute),
@@ -369,10 +494,7 @@ class PumpSyncImplementation @Inject constructor(
                     pumpSerial = pumpSerial
                 )
             )
-        } ?: run {
-            aapsLogger.debug(LTag.DATABASE, "Storing of TemporaryBasal $rate ${dateUtil.dateAndTimeAndSecondsString(timestamp)} ignored. No profile running.")
-            return false
-        }
+        } ?: return false
         val result = persistenceLayer.insertTemporaryBasalWithTempId(temporaryBasal)
         return result.inserted.isNotEmpty()
     }
@@ -389,7 +511,7 @@ class PumpSyncImplementation @Inject constructor(
         pumpSerial: String
     ): Boolean {
         if (!confirmActivePump(timestamp, pumpType, pumpSerial)) return false
-        val temporaryBasal = profileFunction.getProfile(timestamp)?.let { profile ->
+        val temporaryBasal = profileForRecord(timestamp, "temporary basal $rate")?.let { profile ->
             TB(
                 timestamp = timestamp,
                 rate = rate.iU(concentration = profile.insulinConcentration(), isAbsolute = isAbsolute),
@@ -403,10 +525,7 @@ class PumpSyncImplementation @Inject constructor(
                     pumpSerial = pumpSerial
                 )
             )
-        } ?: run {
-            aapsLogger.debug(LTag.DATABASE, "Storing of TemporaryBasal $rate ${dateUtil.dateAndTimeAndSecondsString(timestamp)} ignored. No profile running.")
-            return false
-        }
+        } ?: return false
         val result = persistenceLayer.syncPumpTemporaryBasalWithTempId(temporaryBasal, type?.toDbType())
         return result.updated.isNotEmpty()
     }
@@ -433,12 +552,18 @@ class PumpSyncImplementation @Inject constructor(
     }
 
     override suspend fun syncExtendedBolusWithPumpId(timestamp: Long, rate: PumpRate, duration: Long, isEmulatingTB: Boolean, pumpId: Long, pumpType: PumpType, pumpSerial: String): Boolean {
-        if (!confirmActivePump(timestamp, pumpType, pumpSerial)) return false
-        val extendedBolus = profileFunction.getProfile(timestamp)?.let { profile ->
+        val start = startInAaps(timestamp, duration, pumpType, pumpSerial) { from, to ->
+            persistenceLayer.getExtendedBolusesStartingFromTimeToTime(from, to, true)
+                .firstOrNull { it.ids.pumpId == pumpId && it.ids.pumpType == pumpType && it.ids.pumpSerial == pumpSerial }
+                ?.let { Earlier(endedByPump = it.ids.endId != null, followed = persistenceLayer.getExtendedBolusesStartingFromTime(it.timestamp + 1, true).isNotEmpty()) }
+        } ?: return false
+        // Taken from the registration: only the part that is still to come.
+        val part = if (start == timestamp) 1.0 else (duration - (start - timestamp)) / duration.toDouble()
+        val extendedBolus = profileForRecord(start, "extended bolus $rate")?.let { profile ->
             EB(
-                timestamp = timestamp,
-                amount = rate.iU(concentration = profile.insulinConcentration(), isAbsolute = true),
-                duration = duration,
+                timestamp = start,
+                amount = rate.iU(concentration = profile.insulinConcentration(), isAbsolute = true) * part,
+                duration = duration - (start - timestamp),
                 isEmulatingTempBasal = isEmulatingTB,
                 ids = IDs(
                     pumpId = pumpId,
@@ -446,17 +571,16 @@ class PumpSyncImplementation @Inject constructor(
                     pumpSerial = pumpSerial
                 )
             )
-        } ?: run {
-            aapsLogger.debug(LTag.DATABASE, "Storing of TemporaryBasal $rate ${dateUtil.dateAndTimeAndSecondsString(timestamp)} ignored. No profile running.")
-            return false
-        }
+        } ?: return false
         val result = persistenceLayer.syncPumpExtendedBolus(extendedBolus)
         return result.inserted.isNotEmpty()
     }
 
     override suspend fun syncStopExtendedBolusWithPumpId(timestamp: Long, endPumpId: Long, pumpType: PumpType, pumpSerial: String): Boolean {
-        if (!confirmActivePump(timestamp, pumpType, pumpSerial)) return false
-        val result = persistenceLayer.syncPumpStopExtendedBolusWithPumpId(timestamp, endPumpId, pumpType, pumpSerial)
+        val at = stopInAaps(timestamp, pumpType, pumpSerial) { time ->
+            persistenceLayer.getExtendedBolusActiveAt(time)?.takeIf { it.ids.pumpType == pumpType && it.ids.pumpSerial == pumpSerial }?.timestamp
+        } ?: return false
+        val result = persistenceLayer.syncPumpStopExtendedBolusWithPumpId(at, endPumpId, pumpType, pumpSerial)
         return result.updated.isNotEmpty()
     }
 
@@ -479,4 +603,10 @@ class PumpSyncImplementation @Inject constructor(
     }
 
     override suspend fun isProfileRunning(time: Long): Boolean = profileFunction.getProfile() != null
+
+    private companion object {
+
+        /** How far a pump clock may be behind the phone for a record to take the first profile. */
+        const val PUMP_CLOCK_BEHIND = 60_000L
+    }
 }

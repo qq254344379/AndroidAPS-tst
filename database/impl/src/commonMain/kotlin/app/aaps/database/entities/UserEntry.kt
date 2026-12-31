@@ -127,6 +127,7 @@ data class UserEntry(
         RUNNING_MODE_UPDATED,
         SCENE_ACTIVATED,
         SCENE_DEACTIVATED,
+        SCENE_CHANGED,
         REMOTE_CONFIG_CHANGED,
         UNKNOWN
         ;
@@ -161,6 +162,7 @@ data class UserEntry(
         BG,                 //From BG plugin => Add One Source per BG Source for Calibration or Sensor Change
         Aidex,
         Dexcom,
+        DexcomG7,
         Eversense,
         Glimp,
         MM640g,
@@ -184,6 +186,7 @@ data class UserEntry(
         DanaRv2,
         DanaRS,
         DanaI,
+        DanaI2,
         DiaconnG8,
         Insight,
         Combo,
@@ -191,6 +194,7 @@ data class UserEntry(
         Omnipod,            //No entry currently
         OmnipodEros,
         OmnipodDash,        //No entry currently
+        Omnipod5,
         EOPatch2,
         Equil,
         Medtrum,
@@ -215,6 +219,8 @@ data class UserEntry(
         BgFragment,
         Garmin,
         Database,           //for PersistenceLayer
+
+        Carelevo,
         Unknown,            //if necessary
         ;
 

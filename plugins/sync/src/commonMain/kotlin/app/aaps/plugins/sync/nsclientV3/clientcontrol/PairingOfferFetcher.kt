@@ -1,13 +1,13 @@
 package app.aaps.plugins.sync.nsclientV3.clientcontrol
 
-import kotlin.io.encoding.Base64
-import kotlin.io.encoding.ExperimentalEncodingApi
 import androidx.annotation.VisibleForTesting
 import app.aaps.core.data.json.OrgJsonCompat.optJsonObjectCompat
 import app.aaps.core.data.json.OrgJsonCompat.optStringCompat
 import app.aaps.core.interfaces.logging.AAPSLogger
 import app.aaps.core.interfaces.logging.LTag
 import app.aaps.core.interfaces.utils.DateUtil
+import app.aaps.core.nssdk.exceptions.UnsuccessfulNightscoutException
+import app.aaps.core.nssdk.interfaces.NSAndroidClient
 import app.aaps.core.nssdk.localmodel.clientcontrol.PairingOffer
 import app.aaps.core.nssdk.localmodel.clientcontrol.PairingPayload
 import app.aaps.core.nssdk.utils.ClientControlPairingCrypto
@@ -15,12 +15,14 @@ import app.aaps.plugins.sync.nsclientV3.NSClientV3Plugin
 import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.SingleIn
-import kotlinx.io.IOException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.io.IOException
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
+import kotlin.io.encoding.Base64
+import kotlin.io.encoding.ExperimentalEncodingApi
 
 /**
  * Client-side fetcher for PIN-wrapped pairing offers.
@@ -30,12 +32,17 @@ import kotlinx.serialization.json.Json
  * `NoMatch` if no offer accepts the PIN, or `Ambiguous` if more than one does (8-digit PIN
  * collision — refuse rather than pair to the wrong master).
  *
+ * Before that it checks this phone's token. A PIN does not repair a token: the master sends a new one only as the answer
+ * to the hello, and the hello must be written to Nightscout. So with a token that Nightscout does not accept, or that may
+ * only read, the answer is `TokenNotUsable`, and nothing is paired.
+ *
  * The unwrap loop runs on [Dispatchers.Default] because each PBKDF2 attempt costs ~200ms;
  * trying it on Main blocks the UI long enough to trigger ANR with a handful of stale offers.
  */
 @OptIn(ExperimentalEncodingApi::class)
 @SingleIn(AppScope::class)
-class PairingOfferFetcher @Inject constructor(
+@Inject
+class PairingOfferFetcher(
     private val nsClientV3Plugin: () -> NSClientV3Plugin,
     private val dateUtil: DateUtil,
     private val aapsLogger: AAPSLogger
@@ -61,6 +68,9 @@ class PairingOfferFetcher @Inject constructor(
         data object Ambiguous : Result()
         data object NoMatch : Result()
         data object NotAvailable : Result()
+
+        /** Nightscout does not accept this phone's token, or the token may not write the hello. */
+        data object TokenNotUsable : Result()
     }
 
     suspend fun findOfferForPin(pin: String): Result {
@@ -69,10 +79,14 @@ class PairingOfferFetcher @Inject constructor(
             return Result.NotAvailable
         }
         val resp = try {
+            if (!tokenMayWrite(client)) {
+                aapsLogger.error(LTag.NSCLIENT, "PairingOfferFetcher: the token of this phone may only read")
+                return Result.TokenNotUsable
+            }
             client.searchSettings(limit = SEARCH_LIMIT)
         } catch (e: IOException) {
-            aapsLogger.error(LTag.NSCLIENT, "PairingOfferFetcher: searchSettings failed: ${e.message}")
-            return Result.NotAvailable
+            aapsLogger.error(LTag.NSCLIENT, "PairingOfferFetcher: Nightscout not available: ${e.message}")
+            return if (e.isTokenRefused()) Result.TokenNotUsable else Result.NotAvailable
         }
         // Off Main: PBKDF2 is ~200ms per candidate offer; on Main this trips ANR with a few stale offers.
         return withContext(unwrapDispatcher) {
@@ -105,6 +119,18 @@ class PairingOfferFetcher @Inject constructor(
             }
         }
     }
+
+    /**
+     * Whether the token may write the hello. When Nightscout answers, but with no usable status, that says nothing about
+     * the token: true, and the search decides.
+     */
+    private suspend fun tokenMayWrite(client: NSAndroidClient): Boolean =
+        try {
+            client.getStatus().apiPermissions.mayWriteSettings()
+        } catch (e: UnsuccessfulNightscoutException) {
+            aapsLogger.warn(LTag.NSCLIENT, "PairingOfferFetcher: no status from Nightscout: ${e.message}")
+            true
+        }
 
     private fun tryUnwrap(offer: PairingOffer, pin: String, now: Long): PairingPayload? {
         val salt = decodeB64(offer.kdfSaltB64) ?: return null

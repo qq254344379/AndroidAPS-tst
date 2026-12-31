@@ -2,6 +2,7 @@ package app.aaps.core.nssdk.networking
 
 import app.aaps.core.nssdk.exceptions.DateHeaderOutOfToleranceException
 import app.aaps.core.nssdk.exceptions.InvalidAccessTokenException
+import app.aaps.core.nssdk.networking.NsAuth.REFRESHABLE
 import app.aaps.core.nssdk.networking.Status.MESSAGE_DATE_HEADER_OUT_OF_TOLERANCE
 import app.aaps.core.nssdk.nsSdkJson
 import app.aaps.core.nssdk.remotemodel.RemoteAuthResponse
@@ -27,7 +28,8 @@ import kotlin.time.Clock
  *   request - it answers **200 with the anonymous role**, which flows into `hasWritePermission` and
  *   makes `DataSyncWorker` skip the whole upload block. Nothing is logged. Here the header is always
  *   sent, even while the token is still empty.
- * - it refreshes on 401 only; Nightscout also answers **403**.
+ * - it refreshes on 401 only. This refreshes on 401 and 403, because Nightscout answers 403 for a
+ *   deleted token - see [REFRESHABLE].
  * - its refresh hook never sees the response body, so the clock-skew case below could not exist.
  *
  * `NsSdkAuthContractTest` pins all of it.
@@ -104,6 +106,23 @@ internal object NsAuth {
     // is already a dependency of this module.
     private fun nowMillis(): Long = Clock.System.now().toEpochMilliseconds()
 
-    /** Nightscout answers 403 as well as 401 for an expired token. */
+    /**
+     * What is treated as "worth trying a new token for".
+     *
+     * **The 403 is needed.** Checked in the server source and against a live Nightscout (2026-10-21):
+     * - a broken or expired login (JWT): 401;
+     * - a login whose access token lacks the permission for the call: 403;
+     * - a login whose access token was **deleted** in Nightscout: also 403, not 401. API v3 still
+     *   accepts the signed login, finds no token behind it, and so finds no permission. The login
+     *   itself stays valid for up to 8 hours.
+     *
+     * Only the refresh tells the last two apart: asked for a new login for a deleted token,
+     * Nightscout answers 401, which becomes [InvalidAccessTokenException]. Without 403 here, a phone
+     * whose token was deleted (for example a client removed on the master) would see "no permission"
+     * for up to 8 hours instead of "invalid token".
+     *
+     * The cost is one refresh and one retry for each call that really lacks the permission. It is
+     * **not** the Drive bug: nothing here clears a credential, so no user is signed out by it.
+     */
     private val REFRESHABLE = listOf(401, 403)
 }

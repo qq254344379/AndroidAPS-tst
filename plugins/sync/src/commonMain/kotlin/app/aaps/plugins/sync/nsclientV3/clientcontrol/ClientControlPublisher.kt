@@ -35,12 +35,14 @@ import kotlinx.serialization.json.put
  * embedded under `envelope`.
  */
 @SingleIn(AppScope::class)
-class ClientControlPublisher @Inject constructor(
+@Inject
+class ClientControlPublisher(
     private val pairingRepository: ClientPairingRepository,
     private val nsClientV3Plugin: () -> NSClientV3Plugin,
     private val nsClientRepository: NSClientRepository,
     private val dateUtil: DateUtil,
-    private val aapsLogger: AAPSLogger
+    private val aapsLogger: AAPSLogger,
+    private val clientTokenNotice: ClientTokenNotice
 ) {
 
     companion object {
@@ -62,6 +64,10 @@ class ClientControlPublisher @Inject constructor(
         // The master writes here; the client reads here. Shares IDENTIFIER_PREFIX, so the master receiver MUST
         // skip it (it is not an inbound command envelope) — see ClientControlReceiver.
         const val IDENTIFIER_PROGRESS_PREFIX = "${IDENTIFIER_PREFIX}progress_"
+
+        // Master→client answer to the key exchange in a hello (KeyExchangeEnvelope), one per client. The master writes
+        // and deletes it; the client reads it. Shares IDENTIFIER_PREFIX, so the master receiver MUST skip it.
+        const val IDENTIFIER_KEY_PREFIX = "${IDENTIFIER_PREFIX}key_"
         const val SCHEMA_VERSION = 1
 
         // Fire-and-forget commands keep the historical ±5 min skew window as their validity, so adding
@@ -104,6 +110,18 @@ class ClientControlPublisher @Inject constructor(
         publishTracked(message, dateUtil.now() + FIRE_AND_FORGET_TTL_MS, wantsAck = false).result
 
     /**
+     * The hello, with the public key of a new key exchange: the master answers with a key doc and the pairing secret
+     * is replaced (`ClientPairingRepository.completeKeyExchange`). A hello that was not sent gives the exchange up, so
+     * the next one can go at once.
+     */
+    suspend fun publishHello(): ClientControlSendResult {
+        val publicKey = pairingRepository.startKeyExchange(dateUtil.now())
+        val result = publish(ClientControlMessage.Hello(publicKey = publicKey))
+        if (result != ClientControlSendResult.Success && publicKey != null) pairingRepository.abandonKeyExchange(publicKey)
+        return result
+    }
+
+    /**
      * Like [publish], but carries an explicit [validUntil] (command expiry the master enforces) and
      * returns the envelope's `counter` on success so a round-trip caller can correlate the master's
      * ACK. The counter is null on any non-Success result (nothing was signed/sent). [wantsAck]
@@ -131,14 +149,18 @@ class ClientControlPublisher @Inject constructor(
             is ClientControlMessage.ScenePrepare,
             is ClientControlMessage.SceneCommit,
             is ClientControlMessage.SceneStop,
+            is ClientControlMessage.SceneChangePrepare,
+            is ClientControlMessage.SceneChangeCommit,
             ClientControlMessage.Ping,
             ClientControlMessage.DismissAlarm,
+            is ClientControlMessage.AlertSilence,
             ClientControlMessage.StopBolus,
             is ClientControlMessage.PreferencesUpdate,
             is ClientControlMessage.BolusPrepare,
             is ClientControlMessage.BolusCommit,
             is ClientControlMessage.WizardPrepare,
-            is ClientControlMessage.BatchPrepare -> "$IDENTIFIER_CMD_PREFIX${type}_${pairing.clientId}"
+            is ClientControlMessage.BatchPrepare,
+            is ClientControlMessage.EatReminderControl -> "$IDENTIFIER_CMD_PREFIX${type}_${pairing.clientId}"
         }
         val result = uploadEnvelope(identifier, envelope)
         return TrackedPublish(result, if (result is ClientControlSendResult.Success) envelope.counter else null)
@@ -168,16 +190,22 @@ class ClientControlPublisher @Inject constructor(
                 onSuccess = { resp ->
                     if (resp.response in 200..299) {
                         nsClientRepository.addLog("► CLIENTCTL", "$identifier counter=${envelope.counter}")
+                        clientTokenNotice.accepted(mayWrite = true)
                         ClientControlSendResult.Success
                     } else {
                         aapsLogger.error(LTag.NSCLIENT, "ClientControl publish HTTP ${resp.response}: ${resp.errorResponse}")
                         nsClientRepository.addLog("✕ CLIENTCTL", "$identifier HTTP ${resp.response}")
-                        ClientControlSendResult.PublishFailed("HTTP ${resp.response}")
+                        // Still refused after a new login: the token is good, but it may not write.
+                        val refused = resp.response == 401 || resp.response == 403
+                        if (refused) clientTokenNotice.accepted(mayWrite = false)
+                        ClientControlSendResult.PublishFailed("HTTP ${resp.response}", tokenRefused = refused)
                     }
                 },
                 onFailure = { t ->
                     aapsLogger.error(LTag.NSCLIENT, "ClientControl publish exception: ${t.message}", t)
-                    ClientControlSendResult.PublishFailed(t.message)
+                    val refused = t.isTokenRefused()
+                    if (refused) clientTokenNotice.refused()
+                    ClientControlSendResult.PublishFailed(t.message, tokenRefused = refused)
                 }
             )
     }

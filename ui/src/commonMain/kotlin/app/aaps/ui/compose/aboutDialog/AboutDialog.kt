@@ -9,14 +9,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
@@ -31,7 +29,6 @@ import app.aaps.core.interfaces.configuration.ExternalOptions
 import app.aaps.core.ui.CoreUiStrings
 import app.aaps.core.ui.compose.LocalAppIcon
 import app.aaps.core.ui.compose.stringResource
-import app.aaps.ui.UiStrings
 
 data class AboutDialogData(
     val title: String,
@@ -46,7 +43,14 @@ data class AboutDialogData(
 @Composable
 fun AboutAlertDialog(
     data: AboutDialogData,
-    onOpenBatteryHelp: () -> Unit,
+    /**
+     * Null where there is no such problem, and then no button is drawn.
+     *
+     * Only Android lets the device maker kill a background app, and the page this opens is that
+     * site's page for the maker of the current device. Off Android it built an address for a
+     * manufacturer the site has never heard of - see `Config.oemBackgroundKilling`.
+     */
+    onOpenBatteryHelp: (() -> Unit)?,
     onDismiss: () -> Unit
 ) {
     val annotatedMessage = buildClickableMessage(data.message)
@@ -97,11 +101,11 @@ fun AboutAlertDialog(
                 Text(stringResource(CoreUiStrings.ok))
             }
         },
-        dismissButton = {
-            TextButton(
-                onClick = onOpenBatteryHelp
-            ) {
-                Text(stringResource(CoreUiStrings.cta_dont_kill_my_app_info))
+        dismissButton = onOpenBatteryHelp?.let { openHelp ->
+            {
+                TextButton(onClick = openHelp) {
+                    Text(stringResource(CoreUiStrings.cta_dont_kill_my_app_info))
+                }
             }
         },
         properties = DialogProperties(dismissOnBackPress = true, dismissOnClickOutside = true)

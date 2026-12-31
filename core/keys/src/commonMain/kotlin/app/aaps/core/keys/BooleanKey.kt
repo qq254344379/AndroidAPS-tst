@@ -1,5 +1,6 @@
 package app.aaps.core.keys
 
+import app.aaps.core.keys.interfaces.AppPlatform
 import app.aaps.core.keys.interfaces.BooleanPreferenceKey
 import app.aaps.core.keys.interfaces.ElementVisibility
 import app.aaps.core.keys.interfaces.PreferenceEnabledCondition
@@ -16,14 +17,13 @@ enum class BooleanKey(
     override val preferenceType: PreferenceType = PreferenceType.SWITCH,
     override val calculatedDefaultValue: Boolean = false,
     override val defaultedBySM: Boolean = false,
+    override val platforms: Set<AppPlatform> = AppPlatform.ALL,
     override val showInApsMode: Boolean = true,
     override val showInNsClientMode: Boolean = true,
     override val showInPumpControlMode: Boolean = true,
     override val dependency: BooleanPreferenceKey? = null,
-    override val negativeDependency: BooleanPreferenceKey? = null,
     override val hideParentScreenIfHidden: Boolean = false,
     override val engineeringModeOnly: Boolean = false,
-    override val exportable: Boolean = true,
     override val visibility: ElementVisibility = ElementVisibility.ALWAYS,
     override val enabledCondition: PreferenceEnabledCondition = PreferenceEnabledCondition.ALWAYS,
     override val sync: SyncSpec? = null
@@ -36,7 +36,15 @@ enum class BooleanKey(
         enabledCondition = PreferenceEnabledCondition { it.isConcentrationEnabled },
         sync = SyncSpec(SyncChannel.Cold, SyncDirection.Bidirectional)
     ),
-    OverviewKeepScreenOn(key = "keep_screen_on", defaultValue = false, title = KeysStrings.pref_title_keep_screen_on, summary = KeysStrings.pref_summary_keep_screen_on, calculatedDefaultValue = true),
+    // Not on desktop: a desktop screen is the machine's business, not the app's. Android holds the
+    // `FLAG_KEEP_SCREEN_ON` window flag in ComposeMainActivity and iOS sets `idleTimerDisabled` in
+    // `KeepScreenOnEffect`. Both only reach as far as the app being on screen - the window flag is no
+    // more able to light the screen from the background than iOS is, which is what this comment used
+    // to claim set them apart.
+    OverviewKeepScreenOn(
+        key = "keep_screen_on", defaultValue = false, title = KeysStrings.pref_title_keep_screen_on, summary = KeysStrings.pref_summary_keep_screen_on,
+        calculatedDefaultValue = true, platforms = setOf(AppPlatform.Android, AppPlatform.Ios)
+    ),
     OverviewShowTreatmentButton(key = "show_treatment_button", defaultValue = false, title = KeysStrings.pref_title_show_treatment_button, defaultedBySM = true),
     OverviewShowWizardButton(key = "show_wizard_button", defaultValue = true, title = KeysStrings.pref_title_show_wizard_button, defaultedBySM = true),
     OverviewShowInsulinButton(key = "show_insulin_button", defaultValue = true, title = KeysStrings.pref_title_show_insulin_button, defaultedBySM = true),
@@ -62,14 +70,19 @@ enum class BooleanKey(
         sync = SyncSpec(SyncChannel.Cold, SyncDirection.Bidirectional)
     ),
 
-    AlertMissedBgReading("enable_missed_bg_readings", false, KeysStrings.pref_title_alert_missed_bg_reading),
     AlertPumpUnreachable("enable_pump_unreachable_alert", true, KeysStrings.pref_title_alert_pump_unreachable),
-    AlertCarbsRequired("enable_carbs_required_alert_local", true, KeysStrings.pref_title_alert_carbs_required),
-    AlertUrgentAsAndroidNotification("raise_urgent_alarms_as_android_notification", true, KeysStrings.pref_title_alert_urgent_as_android_notification),
-    AlertIncreaseVolume("gradually_increase_notification_volume", true, KeysStrings.pref_title_alert_increase_volume),
+    // Whether a card without buttons is also shown in the Android notification bar. It does not touch alerts that
+    // ring: they always get a notification of their own (decided 2026-12-17). The key keeps its old name, so the
+    // stored value of every user stays.
+    // Android only: iOS gives an app no say in that - the user grants or denies notifications in Settings - so
+    // there is nothing here for the switch to do, and a switch that does nothing reads as a promise.
+    AlertCardsInNotificationBar(
+        "raise_urgent_alarms_as_android_notification", true, KeysStrings.pref_title_alert_cards_in_notification_bar,
+        KeysStrings.pref_summary_alert_cards_in_notification_bar, platforms = AppPlatform.ANDROID_ONLY
+    ),
+    AlertIncreaseVolume("gradually_increase_notification_volume", true, KeysStrings.pref_title_alert_increase_volume, KeysStrings.pref_summary_alert_increase_volume),
     AlertOverrideDoNotDisturb("alert_override_dnd", true, KeysStrings.pref_title_alert_override_dnd, KeysStrings.pref_summary_alert_override_dnd, defaultedBySM = true),
 
-    BgSourceUploadToNs("dexcomg5_nsupload", true, KeysStrings.pref_title_bg_source_upload_to_ns, defaultedBySM = true, hideParentScreenIfHidden = true),
     BgSourceCreateSensorChange("dexcom_lognssensorchange", true, KeysStrings.pref_title_bg_source_create_sensor_change, KeysStrings.pref_summary_bg_source_create_sensor_change, defaultedBySM = true),
     BgSourceRandomBgRandomize("randombg_randomize", true, KeysStrings.pref_title_random_bg_randomize, KeysStrings.pref_summary_random_bg_randomize, defaultedBySM = true),
 
@@ -187,6 +200,11 @@ enum class BooleanKey(
         sync = SyncSpec(SyncChannel.Cold, SyncDirection.Bidirectional)
     ),
 
+    // Simple Mode uploads with no switch, and that is the decision, not an oversight: `defaultedBySM`
+    // hides the row and `hideParentScreenIfHidden` takes the whole Data choices screen with it. Two
+    // separate reviews have read this as a bug and proposed dropping the flags - please do not.
+    // The stored value is still honoured: both FabricPrivacyImpl classes read the raw KeyValueStore,
+    // not `Preferences.get`, so an opt-out made in Advanced mode keeps working back in Simple Mode.
     MaintenanceEnableFabric("enable_fabric2", true, KeysStrings.pref_title_maintenance_enable_fabric, defaultedBySM = true, hideParentScreenIfHidden = true),
 
     // Master-only (not a follower client): unattended settings export backs up the local config, which on a
@@ -203,21 +221,13 @@ enum class BooleanKey(
     SmsAllowRemoteCommands("smscommunicator_remotecommandsallowed", false, KeysStrings.pref_title_sms_allow_remote_commands),
     SmsReportPumpUnreachable("smscommunicator_report_pump_unreachable", true, KeysStrings.pref_title_sms_report_pump_unreachable, KeysStrings.pref_summary_sms_report_pump_unreachable),
 
-    VirtualPumpStatusUpload("virtualpump_uploadstatus", false, KeysStrings.pref_title_virtual_pump_status_upload, showInNsClientMode = false),
-    NsClientUploadData("ns_upload", true, KeysStrings.pref_title_ns_upload_data, KeysStrings.pref_summary_ns_upload_data, showInNsClientMode = false, hideParentScreenIfHidden = true),
-    NsClientAcceptCgmData("ns_receive_cgm", false, KeysStrings.pref_title_ns_receive_cgm, KeysStrings.pref_summary_ns_receive_cgm, showInNsClientMode = false, hideParentScreenIfHidden = true),
-    NsClientAcceptProfileStore("ns_receive_profile_store", false, KeysStrings.pref_title_ns_receive_profile_store, KeysStrings.pref_summary_ns_receive_profile_store, showInNsClientMode = false, hideParentScreenIfHidden = true),
-    NsClientAcceptTempTarget("ns_receive_temp_target", false, KeysStrings.pref_title_ns_receive_temp_target, KeysStrings.pref_summary_ns_receive_temp_target, showInNsClientMode = false, hideParentScreenIfHidden = true),
-    NsClientAcceptProfileSwitch("ns_receive_profile_switch", false, KeysStrings.pref_title_ns_receive_profile_switch, KeysStrings.pref_summary_ns_receive_profile_switch, showInNsClientMode = false, hideParentScreenIfHidden = true),
-    NsClientAcceptInsulin("ns_receive_insulin", false, KeysStrings.pref_title_ns_receive_insulin, KeysStrings.pref_summary_ns_receive_insulin, showInNsClientMode = false, hideParentScreenIfHidden = true),
-    NsClientAcceptCarbs("ns_receive_carbs", false, KeysStrings.pref_title_ns_receive_carbs, KeysStrings.pref_summary_ns_receive_carbs, showInNsClientMode = false, hideParentScreenIfHidden = true),
-    NsClientAcceptTherapyEvent("ns_receive_therapy_events", false, KeysStrings.pref_title_ns_receive_therapy_event, KeysStrings.pref_summary_ns_receive_therapy_event, showInNsClientMode = false, hideParentScreenIfHidden = true),
-    NsClientAcceptRunningMode("ns_receive_running_mode", false, KeysStrings.pref_title_ns_receive_running_mode, KeysStrings.pref_summary_ns_receive_running_mode, showInNsClientMode = false, hideParentScreenIfHidden = true),
-    NsClientAcceptTbrEb("ns_receive_tbr_eb", false, KeysStrings.pref_title_ns_receive_tbr_eb, KeysStrings.pref_summary_ns_receive_tbr_eb, showInNsClientMode = false, engineeringModeOnly = true),
-    NsClientNotificationsFromAlarms("ns_alarms", false, KeysStrings.pref_title_ns_notifications_from_alarms, calculatedDefaultValue = true),
     NsClientNotificationsFromAnnouncements("ns_announcements", false, KeysStrings.pref_title_ns_notifications_from_announcements, calculatedDefaultValue = true),
     NsClientUseCellular("ns_cellular", true, KeysStrings.pref_title_ns_use_cellular),
-    NsClientUseRoaming("ns_allow_roaming", true, KeysStrings.pref_title_ns_use_roaming, dependency = NsClientUseCellular),
+    // Android only. `ReceiverDelegate` reads this in shared code, but the clause it sits in also
+    // needs `ev.roaming`, and neither other shell can ever report that: iOS publishes no roaming
+    // state at all, and desktop calls every link wifi on purpose so these preferences stay out of
+    // the decision. Both say so in their own KDoc. So the row is a control with nothing behind it.
+    NsClientUseRoaming("ns_allow_roaming", true, KeysStrings.pref_title_ns_use_roaming, dependency = NsClientUseCellular, platforms = AppPlatform.ANDROID_ONLY),
     NsClientUseWifi("ns_wifi", true, KeysStrings.pref_title_ns_use_wifi),
     NsClientUseOnBattery("ns_battery", true, KeysStrings.pref_title_ns_use_on_battery),
     NsClientUseOnCharging("ns_charging", true, KeysStrings.pref_title_ns_use_on_charging),
@@ -225,20 +235,21 @@ enum class BooleanKey(
     NsClientCreateAnnouncementsFromErrors("ns_create_announcements_from_errors", false, KeysStrings.pref_title_ns_create_announcements_from_errors, calculatedDefaultValue = true, showInNsClientMode = false),
     NsClientCreateAnnouncementsFromCarbsReq("ns_create_announcements_from_carbs_req", false, KeysStrings.pref_title_ns_create_announcements_from_carbs_req, calculatedDefaultValue = true, showInNsClientMode = false),
     NsClientSlowSync("ns_sync_slow", false, KeysStrings.pref_title_ns_slow_sync),
-    NsClient3UseWs("ns_use_ws", true, KeysStrings.pref_title_ns_use_ws, KeysStrings.pref_summary_ns_use_ws),
-    NsClientAllowClientControl(
+    // The master's "Allow client control" switch: off, the master takes no commands from paired clients.
+    // Off by default, also in simple mode: while it is on, the master keeps a WebSocket to Nightscout open
+    // (NSClientV3Plugin.websocketNeeded), which uses battery. 4.0 turned it on in simple mode but stored the
+    // value when a client was paired, so a master with paired clients keeps it on.
+    AllowClientControl(
         "ns_allow_client_control", false,
         KeysStrings.pref_title_ns_allow_client_control, KeysStrings.pref_summary_ns_allow_client_control,
-        // The rich stop/allow-communication switch lives on the Authorized clients screen; it is ALSO exposed in a
-        // "Remote control" category on the NSCv3 settings screen (NSClientV3Plugin.getPreferenceScreenContent) so it
-        // is reachable from search. Default OFF, but ON in simple mode (resolved in PreferencesImpl.calculatedDefaultValue). Hidden on a client.
-        calculatedDefaultValue = true, showInNsClientMode = false,
-        // Remote control rides the WebSocket — hide the toggle (and its single-item "Remote control" parent category)
-        // when WS is off, and on a client where the key is already hidden (so the category never shows empty).
-        dependency = NsClient3UseWs, hideParentScreenIfHidden = true,
+        // The rich switch lives on the Authorized clients screen; it is ALSO in a "Remote control" category on the
+        // NSCv3 settings screen (NSClientV3Plugin.getPreferenceScreenContent), so search finds it. Hidden on a client.
+        showInNsClientMode = false,
+        // Hide the single-item "Remote control" parent category with the toggle on a client, so the category never
+        // shows empty.
+        hideParentScreenIfHidden = true,
         // Synced master→client (MasterOnly — the client mirrors, never pushes back) so a paired client knows
-        // whether the master is accepting commands and can gate its UI. buildSyncedPrefs publishes the EFFECTIVE
-        // value for this key (see RunningConfigurationImpl), not the raw default.
+        // whether the master is accepting commands and can gate its UI.
         sync = SyncSpec(SyncChannel.Cold, SyncDirection.MasterOnly)
     ),
     OpenHumansWifiOnly("oh_wifi_only", true, KeysStrings.pref_title_openhumans_wifi_only),

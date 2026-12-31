@@ -7,8 +7,6 @@ import app.aaps.core.interfaces.source.XDripSource
 import app.aaps.core.interfaces.sync.DataSyncSelector
 import app.aaps.core.interfaces.sync.DataSyncSelectorXdrip
 import app.aaps.core.interfaces.sync.XDripBroadcast
-import app.aaps.ui.activityMonitor.ActivityStats
-import app.aaps.ui.activityMonitor.ActivityStatsProvider
 import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.ContributesBinding
 import dev.zacsweers.metro.Inject
@@ -32,7 +30,8 @@ import dev.zacsweers.metro.SingleIn
  */
 @ContributesBinding(AppScope::class)
 @SingleIn(AppScope::class)
-class DesktopXDripBroadcast @Inject constructor(
+@Inject
+class DesktopXDripBroadcast(
     private val aapsLogger: AAPSLogger
 ) : XDripBroadcast {
 
@@ -55,20 +54,17 @@ class DesktopXDripBroadcast @Inject constructor(
 /** xDrip+ as a glucose source needs the xDrip+ app, which is an Android one. */
 @ContributesBinding(AppScope::class)
 @SingleIn(AppScope::class)
-class DesktopXDripSource @Inject constructor() : XDripSource {
+@Inject
+class DesktopXDripSource() : XDripSource {
 
     override fun isEnabled(): Boolean = false
 }
 
-/**
- * The Dexcom app is Android only, so there is nothing to ask permission of.
- *
- * [dexcomPackages] returns an empty list rather than the Android package names: nothing here can
- * check whether one is installed, and returning names would invite a caller to believe otherwise.
- */
+/** The Dexcom app is Android only, so there is nothing to ask permission of. */
 @ContributesBinding(AppScope::class)
 @SingleIn(AppScope::class)
-class DesktopDexcomBoyda @Inject constructor(
+@Inject
+class DesktopDexcomBoyda(
     private val aapsLogger: AAPSLogger
 ) : DexcomBoyda {
 
@@ -77,8 +73,6 @@ class DesktopDexcomBoyda @Inject constructor(
     override fun requestPermissionIfNeeded() {
         aapsLogger.debug(LTag.CORE, "No Dexcom app on desktop, so no permission to request")
     }
-
-    override fun dexcomPackages(): List<String> = emptyList()
 }
 
 /**
@@ -90,7 +84,8 @@ class DesktopDexcomBoyda @Inject constructor(
  */
 @ContributesBinding(AppScope::class)
 @SingleIn(AppScope::class)
-class DesktopDataSyncSelectorXdrip @Inject constructor(
+@Inject
+class DesktopDataSyncSelectorXdrip(
     private val aapsLogger: AAPSLogger
 ) : DataSyncSelectorXdrip {
 
@@ -106,25 +101,5 @@ class DesktopDataSyncSelectorXdrip @Inject constructor(
 
     override fun profileReceived(timestamp: Long) {
         aapsLogger.debug(LTag.CORE, "No xDrip sync on desktop; profile at $timestamp ignored")
-    }
-}
-
-/**
- * How long each screen was looked at, which is an Android usage feature.
- *
- * Empty is truthful rather than convenient: nothing on desktop collects these, so there are no stats
- * to report - as opposed to stats existing and being withheld. The screen shows an empty list, which
- * is what "nothing recorded" should look like.
- */
-@ContributesBinding(AppScope::class)
-@SingleIn(AppScope::class)
-class DesktopActivityStatsProvider @Inject constructor(
-    private val aapsLogger: AAPSLogger
-) : ActivityStatsProvider {
-
-    override fun getActivityStats(): List<ActivityStats> = emptyList()
-
-    override fun reset() {
-        aapsLogger.debug(LTag.CORE, "No activity stats are collected on desktop; nothing to reset")
     }
 }

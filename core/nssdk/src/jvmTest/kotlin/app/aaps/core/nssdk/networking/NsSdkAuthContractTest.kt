@@ -3,6 +3,7 @@ package app.aaps.core.nssdk.networking
 import app.aaps.core.nssdk.NSAndroidClientImpl
 import app.aaps.core.nssdk.exceptions.DateHeaderOutOfToleranceException
 import app.aaps.core.nssdk.exceptions.InvalidAccessTokenException
+import app.aaps.core.nssdk.exceptions.NotAllowedNightscoutException
 import com.google.common.truth.Truth.assertThat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.test.runTest
@@ -14,6 +15,7 @@ import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -26,7 +28,8 @@ import java.util.concurrent.atomic.AtomicInteger
  *    unauthenticated request to Nightscout does not fail - it answers **200 with the anonymous
  *    role**, which flows into `lastStatus` -> `hasWritePermission` -> `DataSyncWorker` skipping the
  *    entire upload block. Nothing is logged and nothing throws; uploads simply stop.
- * 2. **Refresh fires on 401 and 403.** `bearer` only handles 401.
+ * 2. **Refresh fires on 401 and 403.** `bearer` only handles 401. Nightscout answers 403 for a
+ *    token that was deleted, so without it the phone would not learn the token is gone.
  * 3. The failing body is inspected **before** refreshing, to detect a clock-skew rejection. A Ktor
  *    refresh hook never sees the body, so that error would disappear.
  * 4. `bearer` serialises refreshes behind a `Mutex`; this code does not. That one is an improvement
@@ -187,6 +190,49 @@ class NsSdkAuthContractTest {
         assertThat(lastRefreshTarget).isEqualTo("/api/v2/authorization/request/REFRESH_TOKEN")
     }
 
+    /** People share their logs, so the digest of the access token must not be in them. The short name of the subject may be. */
+    @Test
+    fun `the log shows the subject name of the access token but not its digest`() = runTest {
+        val log = logOfARefreshWith("abbrev-0123456789abcdef")
+
+        // The server still gets the real token. Only the log hides it.
+        assertThat(lastRefreshTarget).isEqualTo("/api/v2/authorization/request/abbrev-0123456789abcdef")
+        val refreshLines = log.filter { it.contains("/authorization/request/") }
+        assertThat(refreshLines).hasSize(2)
+        refreshLines.forEach { assertThat(it).endsWith("/api/v2/authorization/request/abbrev-***") }
+        assertThat(log.none { it.contains("0123456789abcdef") }).isTrue()
+        // The other calls keep their full address.
+        assertThat(log.count { it.contains("/api/v3/entries") }).isEqualTo(4)
+    }
+
+    /** A user can type anything as the token, for example the API secret. Then no part of it may be in the log. */
+    @Test
+    fun `the log hides a token that is not a subject name and a digest as a whole`() = runTest {
+        listOf("REFRESH_TOKEN", "my-own-secret").forEach { token ->
+            val refreshLines = logOfARefreshWith(token).filter { it.contains("/authorization/request/") }
+            assertThat(refreshLines).hasSize(2)
+            refreshLines.forEach { assertThat(it).endsWith("/api/v2/authorization/request/***") }
+        }
+    }
+
+    private suspend fun logOfARefreshWith(token: String): List<String> {
+        val log = CopyOnWriteArrayList<String>()
+        val loggingClient = NSAndroidClientImpl(
+            baseUrl = server.url("/").toString().trimEnd('/'),
+            accessToken = token,
+            logging = true,
+            logger = { log += it },
+            dispatcher = Dispatchers.Unconfined
+        )
+        val dataCalls = AtomicInteger(0)
+        route(
+            data = { if (dataCalls.incrementAndGet() == 1) status(401, "unauthorized") else ok() },
+            refresh = { ok("""{"token":"NEW_JWT","iat":1,"exp":2}""") }
+        )
+        loggingClient.getSgvs()
+        return log
+    }
+
     // ---------------------------------------------------------------- refresh outcomes
 
     /** A refresh that is itself rejected means the refresh token is bad - a distinct, non-retried error. */
@@ -196,6 +242,34 @@ class NsSdkAuthContractTest {
 
         assertThrows<InvalidAccessTokenException> { client.getSgvs() }
         assertThat(refreshCalls.get()).isEqualTo(1)   // excluded from retry, so exactly one attempt
+    }
+
+    /**
+     * A token deleted in Nightscout, measured on a live server: the old login still gets 403 on
+     * API v3, and only the refresh answers 401. So a 403 must lead to the refresh, or the phone would
+     * not learn that its token is gone until the old login expires.
+     */
+    @Test
+    fun `a deleted token is reported as invalid after a 403`() = runTest {
+        route(data = { status(403, "forbidden") }, refresh = { status(401, "Unauthorized") })
+
+        assertThrows<InvalidAccessTokenException> { client.getSgvs() }
+        assertThat(refreshCalls.get()).isEqualTo(1)
+    }
+
+    /**
+     * The pairing with a PIN starts with this call. A token that may not read the settings (or none at all) has its own
+     * error here, so the user is not told to check the connection. The answer would be the same again: no retry.
+     */
+    @Test
+    fun `a settings search the token may not do is NotAllowed and is not retried`() = runTest {
+        for (code in listOf(401, 403)) {
+            val dataCalls = AtomicInteger(0)
+            route(data = { dataCalls.incrementAndGet(); status(code, "refused") }, refresh = { ok("""{"token":"JWT","iat":1,"exp":2}""") })
+
+            assertThrows<NotAllowedNightscoutException> { client.searchSettings(100) }
+            assertThat(dataCalls.get()).isEqualTo(2) // the call and its one replay after the login
+        }
     }
 
     /**

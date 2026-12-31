@@ -1,6 +1,6 @@
 /*
  * Copyright 2023 Google LLC
- * Adapted for AndroidAPS
+ * Adapted for AAPS
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -161,6 +161,7 @@ fun ProvidePreferenceTheme(
     // Reflect external preference writes (device-to-device sync) into the shared state so every
     // preference screen live-updates, not just on-screen edits. Scoped to synced keys.
     val preferences = LocalPreferences.current
+
     LaunchedEffect(preferences) { observeSyncedKeysIntoState(preferences, sharedPreferenceStates) }
     CompositionLocalProvider(
         LocalPreferenceTheme provides theme,
